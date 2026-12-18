@@ -175,3 +175,76 @@ test('one-stop limit accepts a qualifying nonstop airline offer and excludes dow
     '<div>Book with FlightHubTravel agency<button aria-label="Continue to book with FlightHub for 3289 US dollars">Continue</button></div>');
   assert.deepEqual(F.directOffers(booking,query,itinerary).map(x=>x.cash),[3565]);
 });
+
+const regional={from:'LGA',to:'CAE',date:'2027-01-07',cabin:'economy',stops:0};
+const domesticLabel='From 379 US dollars. Nonstop flight with American. Operated by Republic Airways as American Eagle. Leaves LaGuardia Airport at 12:29 PM on Thursday, January 7 and arrives at Columbia Metropolitan Airport at 2:47 PM on Thursday, January 7. Total duration 2 hr 18 min. 1 carry-on bag included. Select flight';
+const airlineCard=(seller,fare,price)=>'<div>Book with '+seller+'<span>Airline</span><button aria-label="Continue to book with '+seller+(fare?', '+fare:' airline')+' for '+price+' US dollars">Continue</button></div>';
+const domesticPage=(cabin,marker,offers)=>page('<p>One way'+cabin+' 1 passenger Selected flights Track prices Thu, Jan 7 12:29 PM – 2:47 PM AmericanOperated by Republic Airways as American Eagle 2 hr 18 min LGA–CAE Nonstop 258 kg CO2e '+marker+' Booking options</p>'+offers);
+
+test('domestic codeshares use the marketing carrier and its own economy price', {skip:!dom},()=>{
+  const choice=F.parseChoice(domesticLabel,regional);
+  assert.equal(choice.carrier,'American');
+  const booking=domesticPage('Economy (include Basic)','',airlineCard('Republic Airways','Economy',187)+airlineCard('American','Main Cabin',379)+airlineCard('American','First',460));
+  assert.deepEqual(F.directOffers(booking,regional,choice).map(x=>x.cash),[379]);
+  assert.equal(PointLens.cpp(379,25.60,4500).toFixed(2),'7.85');
+  assert.equal(F.parseChoice(domesticLabel.replace('American. Operated by Republic Airways as American Eagle','Delta. Operated by Endeavor Air DBA Delta Connection'),regional).carrier,'Delta');
+});
+test('a domestic first fare under Business requires two First Class labels and no downgrade', {skip:!dom},()=>{
+  const req={...regional,cabin:'business'};
+  const label=domesticLabel.replace('379','460').replace('1 carry-on','First Class 1 carry-on');
+  const chosen=F.parseChoice(label,req);
+  const seller=airlineCard('American','',460);
+  const first=domesticPage('Business Class','First Class',seller);
+  assert.deepEqual(F.directOffers(first,req,chosen).map(o=>[o.cash,o.fare]),[[460,'First Class']]);
+  assert.deepEqual(F.directOffers(first,req,F.parseChoice(domesticLabel,req)),[]);
+  assert.deepEqual(F.directOffers(domesticPage('Business Class','',seller),req,chosen),[]);
+  assert.deepEqual(F.directOffers(domesticPage('Business Class','First Class',airlineCard('American','Main Cabin',379)),req,chosen),[]);
+  assert.deepEqual(F.directOffers(domesticPage('Business Class','First Class',airlineCard('American','Premium Economy',379)),req,chosen),[]);
+  assert.deepEqual(F.directOffers(domesticPage('Business Class','First Class',airlineCard('Delta','',460)),req,chosen),[]);
+});
+test('one-stop pricing matches Air Canada instead of Jazz and excludes a cheaper agency', {skip:!dom},()=>{
+  const req={from:'EWR',to:'NRT',date:'2026-12-31',cabin:'economy',stops:1};
+  const label='From 1071 US dollars. 1 stop flight with Air Canada. Operated by Air Canada Express - Jazz. Leaves Newark Liberty International Airport at 8:00 AM on Thursday, December 31 and arrives at Narita International Airport at 4:30 PM on Friday, January 1. Total duration 18 hr 30 min. Layover (1 of 1) is a 2 hr 52 min layover at Toronto Pearson International Airport in Toronto. Select flight';
+  const booking=page('<p>One wayEconomy 1 passenger $1,048 Lowest total price Selected flights Track prices Thu, Dec 31 8:00 AM – 4:30 PM+1 Air CanadaUnited, ANAOperated by Air Canada Express - Jazz 18 hr 30 min EWR–NRT 1 stop 2 hr 52 min YYZ Booking options</p>'+
+    airlineCard('Air Canada','Standard',1071)+airlineCard('Air Canada','Flex',1165)+
+    '<div>Book with CheapOairTravel agency<button aria-label="Continue to book with CheapOair for 1048 US dollars">Continue</button></div>');
+  const chosen=F.parseChoice(label,req);
+  assert.equal(chosen.carrier,'Air Canada');
+  assert.deepEqual(F.directOffers(booking,req,chosen).map(o=>o.cash),[1071,1165]);
+  assert.equal(F.parseChoice(label,{...req,stops:0}),null);
+  assert.equal(PointLens.fee('+ $80.90 CAD'),null);
+  assert.equal(PointLens.cpp(1052,null,55000).toFixed(2),'1.91');
+});
+
+test('startup waits for a hidden tab, never selects on a focused page, and distinguishes rejected selections', {skip:!dom},async()=>{
+  const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+  for (const mode of ['transient','focused','always-visible','rejected']) {
+    const doc=list(),timers=[],actions=[];
+    let now=0,clicked=false;
+    doc.hidden=mode==='rejected';
+    doc.hasFocus=()=>mode==='focused';
+    doc.querySelector('[role="link"]').onclick=()=>{clicked=true;};
+    const runtime={async sendMessage(msg){
+      actions.push(msg);
+      if(msg.type==='identify') return {q,token:'query',until:26000};
+      if(msg.type==='select'){
+        assert.ok(doc.hidden);
+        return {ok:mode!=='rejected'};
+      }
+    }};
+    const ctx=vm.createContext({document:doc,chrome:{runtime},PointLens:global.PointLens,FlightView:F,
+      Date:{now:()=>now},setTimeout:(fn,ms)=>timers.push([fn,ms])});
+    await vm.runInContext(fs.readFileSync(path.join(__dirname,'../PointLens-Auto/flights.js'),'utf8'),ctx);
+    assert.equal(clicked,false);
+    if(mode==='transient') doc.hidden=true;
+    while(timers.length && now<28000 && !clicked) {
+      const [fn,ms]=timers.shift();now+=ms;await fn();
+    }
+    assert.equal(clicked,mode==='transient');
+    if(mode==='focused'||mode==='always-visible'){
+      assert.deepEqual(actions.map(a=>a.type),['identify','result']);
+      assert.equal(actions.at(-1).error,'cancelled');
+    }
+    if(mode==='rejected')assert.equal(actions.at(-1).error,'unknown');
+  }
+});

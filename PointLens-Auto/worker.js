@@ -10,7 +10,12 @@ function ordered(fn){
   lock=run.catch(()=>{});
   return run;
 }
-const callbacks=new Map();
+// There is at most one lookup. Release the tab synchronously on takeover, even
+// when its event is queued behind a pending storage read or tabs.get().
+let managed;
+function release(tab,error){
+  if(managed && managed.tab===tab) managed.interrupted=error;
+}
 // Keep only the public itinerary and display parameters from the comparison.
 // Seats pages get an expiry to identify the quote, never a URL to supply or change.
 function itinerary(url) {
@@ -47,19 +52,20 @@ async function finish(job,result,leaveOpen=false){
   clearTimeout(timer);
   await session.remove('job');
   chrome.alarms.clear('lookup-timeout').catch(()=>{});
-  const done=callbacks.get(job.token);
-  callbacks.delete(job.token);
-  if (!leaveOpen) {
-    const tab=await chrome.tabs.get(job.tab).catch(()=>null);
-    if(tab && !tab.active && !tab.pinned && ((!tab.url && result.error!=='blocked') || flight(tab.url) ||
-      tab.url===chrome.runtime.getURL('pending.html'))) await chrome.tabs.remove(job.tab).catch(()=>{});
-  }
+  const owner=managed && managed.token===job.token && managed.tab===job.tab ? managed : null;
+  const tab=!leaveOpen && owner && !owner.interrupted && job.tab!==job.owner
+    ? await chrome.tabs.get(job.tab).catch(()=>null) : null;
+  if(owner) managed=undefined;
+  if(owner?.interrupted) result={error:owner.interrupted};
+  else if(tab?.active || tab?.pinned) result={error:'cancelled'};
+  else if(tab && ((!tab.url && result.error!=='blocked') || flight(tab.url)))
+    await chrome.tabs.remove(job.tab).catch(()=>{});
   if (result.offer) await session.set({[job.key]:result});
   if (result.error==='blocked') {
     result.until=Date.now()+15*60000;
     await session.set({pause:result.until});
   }
-  done?.(result.offer?publicQuote(result):result);
+  owner?.reply(result.offer?publicQuote(result):result);
 }
 // A silent tab may have redirected to verification outside our site access.
 // An explicit timeout from the Flights page is just one unavailable fare.
@@ -80,24 +86,33 @@ async function lookup(req,sender,reply){
   const owner=await chrome.tabs.get(sender.tab.id);
   // The user can switch tabs between the visibility check and this lookup.
   // No search started, so leave the visible row queued until Seats regains focus.
-  if(!owner.active) return reply(req.trigger==='visible'?{error:'busy',waitMs:400}:{error:'cancelled'});
+  if(!owner.active) return reply(req.trigger==='visible'?{error:'busy',waitMs:400}:{error:'inactive'});
+  // Start the actual search directly. The ordered message queue holds any
+  // early Flight tab identification request until its job is stored.
   const tab=await chrome.tabs.create({active:false,windowId:owner.windowId,openerTabId:owner.id,
-    url:chrome.runtime.getURL('pending.html')});
+    url:P.googleURL(q)});
+  if(tab.active || tab.pinned || tab.id===owner.id) return reply({error:'cancelled'});
   const job={q,key,trigger:req.trigger,tab:tab.id,owner:owner.id,until:Date.now()+26000,token:crypto.randomUUID()};
+  managed={tab:job.tab,token:job.token,reply};
   try{
     await session.set({job,lastOpen:Date.now()});
-    callbacks.set(job.token,reply);
+    if(managed.interrupted) return finish(job,{error:managed.interrupted},true);
     timer=setTimeout(()=>ordered(()=>silentTimeout(job)),26500);
     chrome.alarms.create('lookup-timeout',{when:job.until+1000});
-    await chrome.tabs.update(tab.id,{url:P.googleURL(q)});
-  }catch{await finish(job,{error:'failed'});}
+  }catch{
+    if ((await current().catch(()=>null))?.token===job.token) return finish(job,{error:'failed'});
+    // Storage failed before this job could be recorded. Never leave the
+    // source waiting indefinitely or close a tab the user might now own.
+    managed=undefined;
+    reply({error:'failed'});
+  }
 }
 async function handle(msg,sender,reply){
   if (seats(sender.url)&&sender.tab && msg.type==='lookup') return lookup(msg,sender,reply);
   if (seats(sender.url)&&sender.tab && msg.type==='openComparison') return openComparison(msg,sender,reply);
   const job=await current();
   if (sender.url===chrome.runtime.getURL('popup.html') && msg.type==='clear'){
-    if (job) await finish(job,{error:'cancelled'});
+    if (job) await finish(job,{error:'off'});
     const keys=Object.keys(await session.get(null)).filter(k=>k.startsWith('price:'));
     await session.remove(keys);
     await chrome.storage.local.set({cleared:Date.now()});
@@ -112,7 +127,8 @@ async function handle(msg,sender,reply){
     if (!/^\d{1,2}:\d\d [AP]M$/.test(time) || !Number.isInteger(stops) || stops<0 ||
         stops>job.q.stops || typeof carrier!=='string' || carrier.length>100) return reply(null);
     const search=itinerary(msg.page)||itinerary(sender.url);
-    await session.set({job:{...job,search,choice:{time,stops,carrier}}});
+    const firstClass=job.q.cabin==='business' && msg.choice.firstClass===true;
+    await session.set({job:{...job,search,choice:{time,stops,carrier,firstClass}}});
     return reply({ok:true});
   }
   if (msg.type==='result'){
@@ -131,17 +147,27 @@ async function handle(msg,sender,reply){
 }
 chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
   if (sender.id!==chrome.runtime.id || sender.frameId>0 || !msg) return false;
+  if (flight(sender.url) && sender.tab && (sender.tab.active ||
+      (msg.type==='result' && msg.error==='cancelled' && msg.token===managed?.token)))
+    release(sender.tab.id,'cancelled');
   ordered(()=>handle(msg,sender,reply)).catch(()=>reply({error:'failed'}));
   return true;
 });
-chrome.tabs.onActivated.addListener(({tabId})=>ordered(async()=>{
-  const job=await current();
-  if (job?.tab===tabId) await finish(job,{error:'cancelled'},true);
-}));
-chrome.tabs.onRemoved.addListener(id=>ordered(async()=>{
-  const job=await current();
-  if (job && (job.tab===id || job.owner===id)) await finish(job,{error:'cancelled'},job.tab===id);
-}));
+chrome.tabs.onActivated.addListener(({tabId})=>{
+  release(tabId,'cancelled');
+  return ordered(async()=>{
+    const job=await current();
+    if (job?.tab===tabId) await finish(job,{error:'cancelled'},true);
+  });
+});
+chrome.tabs.onRemoved.addListener(id=>{
+  release(id,'closed');
+  return ordered(async()=>{
+    const job=await current();
+    if (job?.tab===id) await finish(job,{error:'closed'},true);
+    else if (job?.owner===id) await finish(job,{error:'off'});
+  });
+});
 chrome.storage.onChanged.addListener((change,area)=>{
   if(area==='local' && change.mode) ordered(async()=>{
     const job=await current();

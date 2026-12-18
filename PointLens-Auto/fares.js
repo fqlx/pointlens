@@ -35,8 +35,13 @@ globalThis.FlightView=(()=>{
     const m=clean(text).match(/^From ([\d,]+(?:\.\d{1,2})?) US dollars?\. (Nonstop|[1-5][ -]stops?) flight with (.+?)\. Leaves .+? at (\d{1,2}:\d{2} [AP]M) on [A-Za-z]+, ([A-Za-z]+ \d{1,2}) and arrives .+?Select flight\.?$/i);
     if (!m || !moneyOK(usd(m[1])) || m[5]!==dayParts(q).long || /self.transfer|separate tickets|mixed cabin/i.test(text)) return null;
     const stops=m[2].toLowerCase()==='nonstop'?0:parseInt(m[2],10);
-    if (stops>q.stops || m[3].length>100) return null;
-    return {rank:usd(m[1]),stops,carrier:m[3],time:m[4]};
+    // An "Operated by" note describes the operator, not the airline seller.
+    const carrier=m[3].split(/\. Operated by /i)[0].trim();
+    if (stops>q.stops || !carrier || carrier.length>100) return null;
+    const choice={rank:usd(m[1]),stops,carrier,time:m[4]};
+    if (q.cabin==='business' && stops===0 && /\bFirst Class\b/i.test(text))
+      choice.firstClass=true;
+    return choice;
   }
   function choose(doc,q) {
     if (!matchesQuery(doc,q)) return null;
@@ -69,6 +74,10 @@ globalThis.FlightView=(()=>{
         !new RegExp('\\b'+q.from+'\\s*[–—→-]\\s*'+q.to+'\\b').test(trip) ||
         PointLens.stops(stopCount?.[1])!==choice.stops ||
         /self.transfer|separate tickets|mixed cabin/i.test(trip)) return [];
+    // Google also lists domestic first under Business. Require independent
+    // First Class labels on the search result and selected nonstop itinerary.
+    const firstInBusiness=q.cabin==='business' && choice.stops===0 && choice.firstClass===true &&
+      /\bFirst Class\b/i.test(trip) && !/\b(?:Economy|Premium)\b/i.test(trip);
     const found=[];
     for (const button of doc.querySelectorAll('button[aria-label^="Continue to book with "]')) {
       if (!rendered(button) || button.closest('[aria-hidden="true"]') || button.disabled) continue;
@@ -80,7 +89,11 @@ globalThis.FlightView=(()=>{
           // A premium search can still offer economy downgrades in the
           // same airline card. Require an explicit higher cabin on its fare.
           const cabin=offer.fare.match(/\b(Premium Economy|Economy|Business|First)\b/i);
-          if (cabin ? hasCabin(cabin[1],q) : q.cabin==='economy')
+          if (firstInBusiness && (cabin?.[1].toLowerCase()==='first' ||
+             (!offer.fare && / airline for /i.test(label(button)) &&
+              n.querySelectorAll('button[aria-label^="Continue to book with "]').length===1)))
+            found.push({...offer,fare:offer.fare||'First Class',time:choice.time,stops:0});
+          else if (cabin ? hasCabin(cabin[1],q) : q.cabin==='economy')
             found.push({...offer,time:choice.time,stops:choice.stops});
         }
         break;

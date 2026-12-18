@@ -13,12 +13,23 @@
     await ask({type:'result',token,error,offer,page:globalThis.location?.href}).catch(()=>{});
   }
   const takeover=()=>end('cancelled');
+  // On navigation the new document can report visibility before Chrome
+  // finishes assigning it to the inactive tab. Only operate while hidden.
+  const startupUntil=Date.now()+1800;
+  let observedHidden=false;
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)takeover();});
   for (const type of ['pointerdown','keydown']) document.addEventListener(type,e=>{if(e.isTrusted)takeover();},true);
   async function step(){
     if (stop) return;
     if (Date.now()>until-3000) return end(choice?'unknown':'timeout');
-    if (!document.hidden) return takeover();
+    if (!document.hidden) {
+      if (!observedHidden && !document.hasFocus?.() && Date.now()<startupUntil) {
+        setTimeout(()=>step().catch(()=>end('unknown')),150);
+        return;
+      }
+      return takeover();
+    }
+    observedHidden=true;
     const text=document.body?.innerText||'';
     if (/unusual traffic|verify you are human|not a robot|before you continue to google/i.test(text) ||
         document.querySelector('iframe[src*="recaptcha"]')) return end('blocked');
@@ -43,7 +54,8 @@
         else if (Date.now()-since>=1300) {
           choice=candidate.choice;
           const answer=await ask({type:'select',token,choice,page:globalThis.location?.href});
-          if (!answer?.ok || stop || !document.hidden) return takeover();
+          if (stop || !document.hidden) return takeover();
+          if (!answer?.ok) return end('unknown');
           // Select one result only. Never follow a booking or checkout button.
           if (!candidate.node.isConnected || candidate.node.getAttribute('role')!=='link' ||
              !FlightView.matchesQuery(document,q) ||

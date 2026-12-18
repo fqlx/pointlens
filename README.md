@@ -2,7 +2,7 @@
 
 See what each point saves you in cash, right next to the award price. PointLens compares a one-way award with an airline offer on Google Flights and deducts confirmed USD award fees. Hover for the breakdown or click the price to open Google Flights.
 
-**[Download PointLens Auto for Chrome](https://github.com/fqlx/pointlens/releases/latest/download/PointLens-Auto.zip)** · [Install](#install-in-chrome) · [How it works](#how-it-works) · [Privacy](#privacy-and-limits)
+**[Download PointLens Auto for Chrome](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip)** · [Install](#install-in-chrome) · [How it works](#how-it-works) · [Privacy](#privacy-and-limits)
 
 ![Seats.aero results from New York to Tokyo with a tooltip showing a $1,028 American fare and 2.92 cents per point after $5.60 in fees](docs/pointlens.jpg)
 
@@ -12,13 +12,13 @@ In this example, **35,000 points + $5.60** saves **$1,022.40** compared with a $
 
 Anyone can download, install and run PointLens. It uses desktop Chrome, English-language results and USD. You don't need an API key, a build step or a paid fare service.
 
-1. [Download the ZIP](https://github.com/fqlx/pointlens/releases/latest/download/PointLens-Auto.zip) and extract it. Keep the **PointLens-Auto** folder somewhere permanent.
+1. [Download the ZIP](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip) and extract it. Inside **pointlens-main**, find **PointLens-Auto**. Keep that inner folder somewhere permanent.
 2. Paste `chrome://extensions` into Chrome’s address bar. Turn on **Developer mode**. Disable older copies of PointLens to avoid duplicate badges.
 3. Click **Load unpacked** and select the **PointLens-Auto** folder that contains `manifest.json`.
 4. In Chrome’s Extensions menu, open **PointLens Auto** and choose **Visible awards** for automatic comparisons. New installations start in **Click Check $** mode.
 5. Refresh your [Seats.aero](https://seats.aero/) Quick Compare or Explore table. Keep the tab in focus while prices load.
 
-To update, replace the contents of the installed folder with the new version, click the reload icon on the PointLens card at `chrome://extensions`, then refresh Seats.aero. You can also [download the source](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip) and load its inner **PointLens-Auto** folder.
+To update, replace the contents of the installed folder with the new version, click the reload icon on the PointLens card at `chrome://extensions`, then refresh Seats.aero.
 
 ## Using the table
 
@@ -36,7 +36,7 @@ To update, replace the contents of the installed folder with the new version, cl
 
 PointLens checks the matching award tooltip for the exact points and USD fee. It leaves an asterisk when a fee is missing, ambiguous, in another currency, or zero without a clear waiver.
 
-For each new comparison, PointLens opens a temporary Google Flights tab for one adult. It checks the airports, departure date, cabin and maximum stops. It ranks eligible visible itineraries by their advertised price, then checks one itinerary for the lowest qualifying USD offer Google marks as sold by a matching airline. Higher cabins require a fare that explicitly names the cabin.
+For each new comparison, PointLens opens a temporary Google Flights tab for one adult. It checks the airports, departure date, cabin and maximum stops. It ranks eligible visible itineraries by their advertised price, then checks one itinerary for the lowest qualifying USD offer Google marks as sold by a matching airline. For codeshares, it matches the seller to a marketing carrier. Higher cabins require an explicit cabin label. Google sometimes lists domestic first under Business. PointLens can use an unnamed airline offer in that case only if both the nonstop result and the selected itinerary explicitly say First Class and the airline shows a single offer.
 
 The comparison can have a different airline, departure time, baggage allowance or fare rules. It can also have fewer stops. It may miss a cheaper ticket. Check the itinerary and final price with the airline before transferring points.
 
@@ -46,7 +46,7 @@ Hover for the reason. PointLens shows **Retry** when it cannot confirm a compara
 
 - **Pause** can mean Google requested verification. PointLens stops lookups for 15 minutes when it detects a challenge.
 - **Clear prices** clears session quotes and cancels a pending lookup. In Visible awards mode, eligible rows will be checked again. Pause first to keep the table clear.
-- Seeing timeouts on one-stop awards in version 1.5.0? Update to 1.5.1 or later and reload both the extension and the results page.
+- For older copies showing **Background search stopped**, update to 1.5.2 or later. Reload both the extension and the Seats.aero page. The new tooltip distinguishes a closed comparison tab from an activated one.
 
 ## Privacy and limits
 

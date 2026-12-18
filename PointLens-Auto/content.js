@@ -84,7 +84,10 @@
   const problems={
     unknown:'No matching airline seller confirmed.',timeout:'No matching fare confirmed in time.',
     blocked:'Google Flights unavailable or needs verification. Searches paused for 15 minutes.',
-    cancelled:'Background search stopped.',busy:'Another lookup just started. Try again shortly.',
+    cancelled:'The comparison tab became active. Leave it in the background and retry.',
+    closed:'The comparison tab closed before a fare was confirmed. Click Retry to check again.',
+    inactive:'Return to this Seats.aero tab and click Retry.',
+    busy:'Another lookup just started. Try again shortly.',
     invalid:'Check the airports and date.',failed:'Search unavailable. Check Google Flights site access.',
     off:'Searches paused in PointLens.'
   };
