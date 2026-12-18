@@ -1,0 +1,180 @@
+// Run with linkedom installed for tests only. No browser or network required.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
+const vm = require('node:vm');
+const {setTimeout: pause} = require('node:timers/promises');
+let dom;
+try { dom = require('linkedom'); } catch (err) {
+  if (err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+
+const award = day => `<tr>
+  <td data-col-id="date">Feb ${day}, 2027</td>
+  <td data-col-id="source">American</td>
+  <td data-col-id="departs"><span data-slot="airport-code-badge">LGA</span></td>
+  <td data-col-id="arrives"><span data-slot="airport-code-badge">MIA</span></td>
+  <td data-col-id="economy"><button><div data-slot="cabin-price-badge">
+    <span>Direct</span><span>11.5k</span></div></button></td>
+  <td data-col-id="business">Not Available</td>
+</tr>`;
+
+async function setup() {
+  const {window, document} = dom.parseHTML('<html><body><table><tbody></tbody></table></body></html>');
+  const body = document.querySelector('tbody');
+  body.innerHTML = award(11) + award(10);
+  document.hasFocus = () => true;
+  const rates = () => [...body.querySelectorAll('.pl-rate')].map(el => el.textContent);
+  function fire(node, type, props = {}) {
+    const event = new window.Event(type, {bubbles: ['click', 'keydown'].includes(type), cancelable: true});
+    Object.assign(event, props);
+    Object.defineProperty(event, 'isTrusted', {value: true});
+    node.dispatchEvent(event);
+    return event;
+  }
+
+  const messages = [];
+  const expires = Date.now() + 900000;
+  let changed;
+  const chrome = {
+    runtime: {async sendMessage(msg) {
+      messages.push(structuredClone(msg));
+      if (msg.type === 'openComparison') return {ok: true};
+      const offer = {cash: 132, seller: 'American', fare: 'Basic Economy', time: '7:52 AM', stops: 0};
+      return {offer, expires};
+    }},
+    storage: {
+      onChanged: {addListener(fn) { changed = fn; }},
+      local: {async get() { return {mode: 'click'}; }}
+    }
+  };
+  const context = vm.createContext({
+    window, document, chrome, console, AbortController, URL, innerWidth: 1250, innerHeight: 800,
+    MutationObserver: window.MutationObserver, setTimeout, clearTimeout, setInterval() {}
+  });
+  for (const file of ['core.js', 'content.js']) {
+    vm.runInContext(readFileSync(join(__dirname, '../PointLens-Auto', file), 'utf8'), context, {filename: file});
+  }
+
+  await pause(20);
+  return {document, body, rates, fire, changed, messages, expires};
+}
+
+async function showTooltip(host) {
+  const tip = host.ownerDocument.createElement('div');
+  tip.setAttribute('data-reka-popper-content-wrapper', '');
+  tip.innerHTML = '<div><span class="simple-tooltip__row"><span>11,500 pts</span><span>+ $5.60 USD</span></span></div>';
+  host.append(tip);
+  await pause(180);
+  return tip;
+}
+
+test('no searches on redraw, click and delayed hover lookups, live award fees', {skip: !dom}, async () => {
+  const {body, rates, fire, changed, messages} = await setup();
+  assert.deepEqual(rates(), ['Check $', 'Check $']);
+  body.innerHTML = award(10) + award(11);
+  await pause(180);
+  const chip = body.querySelector('.pl-rate');
+  chip.click(); // Untrusted page event.
+  await pause(10);
+  assert.equal(messages.length, 0);
+  fire(chip, 'click');
+  await pause(20);
+  assert.equal(messages.length, 1);
+  const {type, trigger, q} = messages[0];
+  assert.equal(type, 'lookup');
+  assert.equal(trigger, 'click');
+  assert.deepEqual({...q}, {from: 'LGA', to: 'MIA', date: '2027-02-10', cabin: 'economy', stops: 0});
+  assert.deepEqual(rates(), ['1.15¢*', 'Check $']);
+
+  const tip = await showTooltip(body.querySelector('button'));
+  assert.deepEqual(rates(), ['1.10¢', 'Check $']);
+  const summary = tip.querySelector('.pl-summary').textContent;
+  assert.match(summary, /\$132/);
+  assert.match(summary, /American/);
+
+  changed({mode: {oldValue: 'click', newValue: 'hover'}}, 'local');
+  const second = body.querySelectorAll('button')[1];
+  fire(second, 'pointerenter');
+  await pause(100);
+  fire(second, 'pointerleave');
+  await pause(900);
+  assert.equal(messages.length, 1, 'passing the pointer over a row must not start a search');
+  fire(second, 'pointerenter');
+  await pause(1000);
+  fire(second, 'pointerleave');
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].trigger, 'hover');
+  assert.equal(messages[1].q.date, '2027-02-11');
+  assert.equal(rates()[1], '1.15¢*');
+});
+
+test('priced chip, native tooltip and Shift+Enter open only the current comparison', {skip: !dom}, async () => {
+  const {body, fire, messages, expires} = await setup();
+  const host = body.querySelector('button'), chip = host.querySelector('.pl-rate');
+  fire(chip, 'click');
+  await pause(20);
+  const expected = {type: 'openComparison', q: messages[0].q, expires};
+  const tip = await showTooltip(host);
+  const price = tip.querySelector('.pl-price');
+  assert.match(price?.textContent || '', /\$132/);
+  let nativeClicks = 0;
+  host.addEventListener('click', () => nativeClicks++);
+  chip.click();
+  price.click();
+  await pause(10);
+  assert.equal(messages.length, 1, 'synthetic clicks cannot request a tab');
+
+  fire(chip, 'click');
+  await pause(20);
+  assert.deepEqual(messages.slice(1), [expected]);
+  fire(price, 'click');
+  await pause(20);
+  assert.deepEqual(messages.slice(1), [expected, expected]);
+  const shiftEnter = fire(host, 'keydown', {key: 'Enter', shiftKey: true});
+  await pause(20);
+  assert.equal(shiftEnter.defaultPrevented, true, 'avoid activating the award button');
+  assert.deepEqual(messages.slice(1), [expected, expected, expected]);
+  fire(host, 'keydown', {key: 'Enter', shiftKey: true, repeat: true});
+  await pause(20);
+  assert.equal(messages.length, 4, 'holding Shift+Enter cannot open more tabs');
+  assert.equal(price.getAttribute('role'), 'link');
+  fire(price, 'keydown', {key: 'Enter'});
+  await pause(20);
+  assert.deepEqual(messages.slice(4), [expected], 'Enter on the focused price opens Google Flights');
+  assert.equal(nativeClicks, 0);
+  fire(host.querySelector('[data-slot="cabin-price-badge"] > span:nth-child(2)'), 'click');
+  assert.equal(nativeClicks, 1, 'normal points click still opens Seats.aero award details');
+
+  // Change row identity before the mutation observer has replaced the old handlers.
+  body.querySelector('[data-col-id="date"]').textContent = 'Feb 12, 2027';
+  fire(chip, 'click');
+  fire(price, 'click');
+  fire(host, 'keydown', {key: 'Enter', shiftKey: true});
+  await pause(20);
+  assert.equal(messages.length, 5, 'neither stale controls nor the normal points click open a tab');
+});
+
+test('floating cash price remains clickable while moving the pointer off the award', {skip: !dom}, async () => {
+  const {document, body, fire, messages, expires} = await setup();
+  const host = body.querySelector('button');
+  fire(host.querySelector('.pl-rate'), 'click');
+  await pause(20);
+  fire(host, 'pointerenter');
+  await pause(450);
+  const floating = document.querySelector('.pl-float');
+  assert.ok(floating?.querySelector('.pl-price'));
+  fire(host, 'pointerleave');
+  await pause(60);
+  assert.ok(floating.isConnected, 'allow the pointer to cross the gap');
+  fire(floating, 'pointerenter');
+  await pause(320);
+  assert.ok(floating.isConnected);
+  fire(floating.querySelector('.pl-price'), 'click');
+  await pause(20);
+  assert.deepEqual(messages.slice(1), [{type: 'openComparison', q: messages[0].q, expires}]);
+  fire(floating, 'pointerleave');
+  await pause(350);
+  assert.equal(document.querySelector('.pl-float'), null);
+});

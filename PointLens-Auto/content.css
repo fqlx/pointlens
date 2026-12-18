@@ -1,0 +1,51 @@
+/* Preserve the native 114 × 32 badge, including its color, click and hover targets. */
+[data-slot="cabin-price-badge"].pl-fare {
+  display:grid!important;
+  grid-template-columns:minmax(0,1fr) auto!important;
+  grid-template-rows:12px 15px!important;
+  column-gap:2px!important;
+  row-gap:0!important;
+  align-items:center!important;
+  padding:2px 5px 3px 6px!important;
+  box-sizing:border-box!important;
+  line-height:1!important;
+}
+.pl-fare>:first-child {grid-area:1 / 1 / 2 / 3;text-align:left;font-size:10px;line-height:12px;opacity:.87}
+.pl-fare>:nth-child(2) {grid-area:2 / 1;font-size:13px;line-height:15px;text-align:left;letter-spacing:-.28px;font-variant-numeric:tabular-nums}
+.pl-fare>.pl-rate {
+  grid-area:1 / 2 / 3 / 3;align-self:center;justify-self:end;
+  background:#f6fbff;color:#225884;border-radius:5px;padding:4px;
+  white-space:nowrap;cursor:pointer;font:600 10.5px/1.1 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;letter-spacing:-.25px;
+}
+.pl-fare>.pl-rate[data-status=priced] {color:#005d50;background:#d8f7eb;font-size:11px}
+.pl-fare>.pl-rate[data-status=empty] {color:#614418;background:#fff6e5;font-size:10px}
+.pl-fare>.pl-rate[data-status=loading] {min-width:29px;text-align:center}
+.pl-fare>.pl-rate:hover {box-shadow:inset 0 0 0 1px currentColor}
+.pl-summary {
+  display:flex!important;flex-direction:column;align-items:center;gap:2px;
+  font:400 11px/1.35 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;letter-spacing:normal;
+  color:inherit;padding:6px 0 2px;margin-top:5px;border-top:1px solid color-mix(in srgb,currentColor 25%,transparent);
+  white-space:normal;text-align:center;overflow-wrap:anywhere;max-width:min(310px,80vw);
+}
+.pl-summary>strong{font:650 13px/1.35 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+.pl-summary>span:last-child{opacity:.84;font-size:10.5px}
+.pl-summary.pl-float {position:fixed;z-index:2147483646;pointer-events:none;background:#142b34;
+  margin:0;padding:10px 14px;border:0;border-radius:9px;color:white;width:max-content;box-shadow:0 5px 18px #051c3030}
+
+/* Only hide an automatically opened tooltip on the specific award being read. */
+button[data-pl-reading]:not(:hover):not(:focus-within) [data-reka-popper-content-wrapper] {
+  opacity:0!important;
+  pointer-events:none!important;
+  transition:none!important;
+}
+
+.pl-fare>.pl-rate[data-status=priced]:hover {text-decoration:underline;text-underline-offset:2px}
+.pl-summary.pl-float.pl-interactive,.pl-summary .pl-price {pointer-events:auto}
+.pl-summary .pl-price {
+  cursor:pointer;color:inherit;text-decoration:underline;text-underline-offset:3px;
+  text-decoration-thickness:1px;padding:3px 5px;border-radius:4px;
+}
+.pl-summary .pl-price::after {content:" ↗";font-size:11px}
+.pl-summary .pl-price:hover,.pl-summary .pl-price:focus-visible {background:rgba(127,157,173,.25)}
+.pl-summary .pl-price:focus-visible {outline:2px solid currentColor}
