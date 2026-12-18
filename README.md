@@ -46,7 +46,7 @@ Hover for the reason. PointLens shows **Retry** when it cannot confirm a compara
 
 - **Pause** can mean Google requested verification. PointLens stops lookups for 15 minutes when it detects a challenge.
 - **Clear prices** clears session quotes and cancels a pending lookup. In Visible awards mode, eligible rows will be checked again. Pause first to keep the table clear.
-- For older copies showing **Background search stopped**, update to 1.5.2 or later. Reload both the extension and the Seats.aero page. The new tooltip distinguishes a closed comparison tab from an activated one.
+- If your copy says **Background search stopped**, update to the latest version. Reload both the extension and the Seats.aero page. The new tooltip distinguishes a closed comparison tab from an activated one.
 
 ## Privacy and limits
 
@@ -58,11 +58,24 @@ Page scripts run on Seats.aero and Google Flights. The Flights script checks whe
 
 ## Development
 
-The extension runs directly from `PointLens-Auto/`. To run all offline tests from the repository root, use Node.js 22 or later.
+Use Node.js 24.12 or later. Chrome users can skip this section. The installer folder already contains the generated JavaScript, static assets and Manifest V3 configuration.
 
 ```sh
 npm install --ignore-scripts
-npm test
+npm run check
 ```
 
-The tests simulate Chrome APIs, award tables and Google Flights pages. They make no flight searches.
+Edit the TypeScript files in `src/`. Run `npm run dev` to rebuild when a source file changes. Reload the unpacked extension and refresh the affected tabs to test a change in Chrome.
+
+| Command | Purpose |
+| --- | --- |
+| `npm run build` | Bundle the four Chrome entry points using esbuild. |
+| `npm test` | Build and run the offline Node test suite. |
+| `npm run format` | Apply Prettier to the source, test files and tooling. |
+| `npm run check` | Run strict TypeScript checks, ESLint with typescript-eslint, formatting checks, bundle verification and tests. |
+
+The build plugin checks extension version consistency, verifies the scripts referenced by the manifest and popup, and rejects external imports. Commit the generated files in `PointLens-Auto/` with their source changes so the public download stays ready to install.
+
+The Seats.aero table logic lives in `src/content.ts` and `src/content/`. The Google Flights parser and lookup flow live in `src/fares.ts` and `src/flights.ts`. The worker coordinates tabs, session storage and timeouts. Shared data types and the Chrome API calls used by PointLens are defined in `src/types.ts` and `src/browser.d.ts`.
+
+Tests simulate Chrome APIs, award tables, Google Flights pages and the popup. They make no live searches. After changing page selectors, also check a nonstop and a connecting itinerary in Chrome. Compare the airline seller, cabin, fees and destination link against the live results.

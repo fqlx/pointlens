@@ -1,0 +1,594 @@
+import { isMode, type LookupResult, type Mode, type Trigger } from './types.ts';
+import {
+  type Award,
+  type AwardDetails,
+  badgeSelector,
+  queryFor,
+  readTooltip,
+} from './content/awards.ts';
+import { type BadgeDisplay, type CachedResult, displayFor } from './content/presentation.ts';
+
+type Timer = ReturnType<typeof setTimeout>;
+
+interface Badge extends Award {
+  badge: HTMLElement;
+  chip: HTMLSpanElement;
+  controller: AbortController;
+  details: AwardDetails | null;
+  tip?: HTMLSpanElement;
+  feeChecked?: boolean;
+  inView?: boolean;
+  opening?: boolean;
+  linkError?: boolean;
+  showFloat?: boolean;
+}
+
+interface FeeProbe {
+  record: Badge;
+  host: HTMLButtonElement;
+  start: number;
+  moved: boolean;
+  timer?: Timer;
+}
+
+const records = new Map<Element, Badge>();
+const answers = new Map<string, CachedResult>();
+const pending = new Set<string>();
+const attempted = new Set<string>();
+let mode: Mode = 'click';
+let epoch = 0;
+let probe: FeeProbe | undefined;
+let active: Badge | undefined;
+let floating: HTMLDivElement | undefined;
+let queueTimer: Timer | undefined;
+let scanTimer: Timer | undefined;
+let hoverTimer: Timer | undefined;
+let lookupTimer: Timer | undefined;
+let leaveTimer: Timer | undefined;
+let settleUntil = 0;
+let waitUntil = 0;
+let pausedUntil = 0;
+let lastKeyboard = 0;
+
+function current(record: Badge): boolean {
+  return (
+    record.badge.isConnected &&
+    record.chip.isConnected &&
+    records.get(record.badge) === record &&
+    queryFor(record.badge)?.id === record.id
+  );
+}
+
+function cached(record: Badge): CachedResult | undefined {
+  const entry = answers.get(record.key);
+  return entry && entry.expires > Date.now() ? entry : undefined;
+}
+
+function priced(record: Badge): boolean {
+  const entry = cached(record);
+  return !!entry && 'offer' in entry;
+}
+
+const viewport =
+  typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const record = records.get(entry.target);
+            if (record) record.inView = entry.isIntersecting && entry.intersectionRatio > 0;
+          }
+          schedule();
+        },
+        { threshold: [0, 0.01] },
+      )
+    : null;
+
+function canStart(): boolean {
+  return mode === 'visible' && !document.hidden && document.hasFocus();
+}
+
+function schedule(settle = false): void {
+  if (settle) settleUntil = Date.now() + 400;
+  if (!canStart() || queueTimer) return;
+  queueTimer = setTimeout(nextVisible, Math.max(70, settleUntil - Date.now()));
+}
+
+function position(record: Badge): DOMRect | undefined {
+  if ((viewport && !record.inView) || !current(record)) return;
+  const rect = record.badge.getBoundingClientRect();
+  if (
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    rect.bottom <= 0 ||
+    rect.right <= 0 ||
+    rect.top >= innerHeight ||
+    rect.left >= innerWidth
+  )
+    return;
+  if (record.badge.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false)
+    return;
+  return rect;
+}
+
+function nextVisible(): void {
+  queueTimer = undefined;
+  if (!canStart()) return;
+  if (Date.now() < settleUntil) return schedule();
+
+  // Sorting and scrolling can replace a badge or reassign it to a different award.
+  const rows = [];
+  for (const record of records.values()) {
+    const { badge } = record;
+    const wantCash = !attempted.has(record.key) && !cached(record);
+    const wantFee =
+      !record.feeChecked &&
+      record.details?.fee == null &&
+      (badge.hasAttribute('data-grace-area-trigger') ||
+        !!badge.closest('button.st-cabin-badge-host'));
+    if (!wantCash && !wantFee) continue;
+    const rect = position(record);
+    if (rect) rows.push({ record, top: rect.top, left: rect.left, wantCash, wantFee });
+  }
+  rows.sort((a, b) => a.top - b.top || a.left - b.left);
+  const cash = rows.find((item) => item.wantCash);
+  if (cash && !pending.size && pausedUntil <= Date.now()) {
+    if (Date.now() >= waitUntil) void lookup(cash.record, 'visible');
+    else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
+  }
+
+  // Cash lookups share route keys. Read local fees per individual award and
+  // leave any tooltip the user is inspecting alone.
+  if (probe || active) return;
+  const fee = rows.find(
+    ({ wantFee, record: { badge } }) =>
+      wantFee &&
+      badge.getAttribute('data-state') === 'closed' &&
+      !badge.closest('button')?.contains(document.activeElement),
+  );
+  if (
+    fee &&
+    !document.querySelector(
+      '[data-grace-area-trigger][data-state$="open"],[role="dialog"][aria-modal="true"]',
+    )
+  ) {
+    readVisibleFee(fee.record);
+  }
+}
+
+async function lookup(record: Badge, trigger: Trigger): Promise<void> {
+  const { key, q } = record;
+  if (pending.has(key) || mode === 'off' || document.hidden || !current(record) || priced(record))
+    return;
+  const generation = epoch;
+  pending.add(key);
+  repaint();
+  let result: LookupResult;
+  try {
+    result = (await chrome.runtime.sendMessage({ type: 'lookup', trigger, q })) ?? {
+      error: 'unknown',
+    };
+  } catch {
+    result = { error: 'failed' };
+  }
+  if (generation !== epoch) return;
+  pending.delete(key);
+
+  if (result.error === 'busy' && mode === 'visible') {
+    // No search started. Wait until the worker becomes available.
+    waitUntil = Date.now() + (result.waitMs || 1200);
+  } else if (result.error !== 'off') {
+    if (trigger === 'visible') attempted.add(key);
+    if (result.offer) {
+      answers.set(key, result);
+    } else {
+      if (result.error === 'blocked') pausedUntil = result.until || Date.now() + 900_000;
+      answers.set(key, { error: result.error, expires: Date.now() + 60_000 });
+    }
+  }
+  repaint();
+  schedule();
+}
+
+function endProbe(completed = false, keepOpen = false): void {
+  if (!probe) return;
+  const { record, host, timer, moved } = probe;
+  probe = undefined;
+  clearTimeout(timer);
+  record.feeChecked = completed;
+  if (!keepOpen && record.badge.isConnected) {
+    if (moved)
+      record.badge.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+    record.badge.dispatchEvent(new FocusEvent('blur'));
+  }
+  // Avoid flashing the native tooltip during its closing transition.
+  const restore = () => {
+    if (probe?.host !== host) host.removeAttribute('data-pl-reading');
+  };
+  if (keepOpen) restore();
+  else setTimeout(restore, 180);
+  schedule();
+}
+
+function readVisibleFee(record: Badge): void {
+  const { badge } = record;
+  const host = badge.closest('button');
+  if (!host || typeof FocusEvent !== 'function') return;
+  const job: FeeProbe = { record, host, start: Date.now(), moved: false };
+  probe = job;
+  host.setAttribute('data-pl-reading', '');
+  // Trigger the site's tooltip without focusing or clicking an award.
+  badge.dispatchEvent(new FocusEvent('focus'));
+  function check(): void {
+    if (probe !== job) return;
+    if (!canStart() || active || !position(record)) return endProbe(false, active === record);
+    const row = readTooltip(record);
+    const age = Date.now() - job.start;
+    if (record.details?.fee != null || (row && age >= 250) || age >= 1100) {
+      endProbe(true);
+      paint(record);
+      return;
+    }
+    if (!row && !job.moved && age >= 100 && typeof PointerEvent === 'function') {
+      job.moved = true;
+      const rect = badge.getBoundingClientRect();
+      badge.dispatchEvent(
+        new PointerEvent('pointermove', {
+          pointerType: 'mouse',
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        }),
+      );
+    }
+    job.timer = setTimeout(check, 40);
+  }
+  job.timer = setTimeout(check, 35);
+}
+
+async function activatePrice(record: Badge): Promise<void> {
+  if (document.hidden || record.opening || !current(record)) return;
+  const entry = cached(record);
+  if (!entry || !('offer' in entry)) return lookup(record, 'click');
+  record.opening = true;
+  try {
+    const response: { ok?: boolean; error?: string } | undefined = await chrome.runtime.sendMessage(
+      { type: 'openComparison', q: record.q, expires: entry.expires },
+    );
+    if (response?.error === 'expired' && answers.get(record.key) === entry) {
+      answers.delete(record.key);
+      return lookup(record, 'click');
+    }
+    record.linkError = !response?.ok;
+  } catch {
+    record.linkError = true;
+  } finally {
+    record.opening = false;
+    paint(record);
+  }
+}
+
+function priceTarget(node: HTMLElement, record: Badge): void {
+  // Do not let the enclosing Seats.aero award button handle a price click.
+  node.addEventListener('pointerdown', (event) => {
+    event.stopPropagation();
+    if (event.button === 0) event.preventDefault();
+  });
+  node.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.isTrusted) void activatePrice(record);
+  });
+}
+
+function summary(container: HTMLElement, display: BadgeDisplay, record: Badge): void {
+  const { lines } = display;
+  const signature = lines.join('\n');
+  if (container.dataset.summary === signature) return;
+  container.dataset.summary = signature;
+  const first = document.createElement('strong');
+  first.textContent = lines[0];
+  if (display.status === 'priced') {
+    first.className = 'pl-price';
+    first.setAttribute('role', 'link');
+    first.setAttribute('aria-label', lines[0] + '. Open Google Flights in a new tab.');
+    first.tabIndex = 0;
+    priceTarget(first, record);
+    first.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || !event.isTrusted) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) void activatePrice(record);
+    });
+  }
+  const rest = lines.slice(1).map((line) => {
+    const span = document.createElement('span');
+    span.textContent = line;
+    return span;
+  });
+  container.replaceChildren(first, ...rest);
+}
+
+function showFloating(record: Badge, display: BadgeDisplay): void {
+  if (!floating) {
+    floating = document.createElement('div');
+    floating.className = 'pl-float pl-summary';
+    floating.setAttribute('role', 'tooltip');
+    floating.addEventListener('pointerenter', () => clearTimeout(leaveTimer));
+    floating.addEventListener('pointerleave', () => leave(record));
+    floating.addEventListener('focusin', () => clearTimeout(leaveTimer));
+    floating.addEventListener('focusout', () => leave(record));
+    floating.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') dismiss();
+    });
+    document.body.append(floating);
+  }
+  summary(floating, display, record);
+  floating.classList.toggle('pl-interactive', display.status === 'priced');
+  const a = record.badge.getBoundingClientRect();
+  const b = floating.getBoundingClientRect();
+  floating.style.left =
+    Math.max(6, Math.min(innerWidth - b.width - 6, a.left + (a.width - b.width) / 2)) + 'px';
+  floating.style.top = (a.top > b.height + 12 ? a.top - b.height - 7 : a.bottom + 7) + 'px';
+}
+
+function paint(record: Badge): void {
+  const { badge, chip, key } = record;
+  if (!badge.isConnected || !chip.isConnected) return;
+  const row = probe?.record === record ? null : readTooltip(record);
+  const display = displayFor(record, {
+    entry: cached(record),
+    mode,
+    pending: pending.has(key),
+    paused: pausedUntil > Date.now(),
+    attempted: attempted.has(key),
+  });
+  if (chip.textContent !== display.label) chip.textContent = display.label;
+  chip.dataset.status = display.status;
+  const hint =
+    display.status === 'priced'
+      ? '. Shift Enter opens Google Flights in a new tab.'
+      : '. Shift Enter to check.';
+  chip.setAttribute('aria-label', display.lines.join('. ') + hint);
+  if (row) {
+    if (!record.tip || record.tip.parentNode !== row.parentNode) {
+      record.tip?.remove();
+      record.tip = document.createElement('span');
+      record.tip.className = 'pl-summary';
+      row.after(record.tip);
+    }
+    summary(record.tip, display, record);
+  } else if (record.tip) {
+    record.tip.remove();
+    delete record.tip;
+  }
+  if (active !== record) return;
+  if (row || !record.showFloat) {
+    floating?.remove();
+    floating = undefined;
+    return;
+  }
+  showFloating(record, display);
+}
+
+function repaint(): void {
+  records.forEach(paint);
+}
+
+function dismiss(): void {
+  clearTimeout(hoverTimer);
+  clearTimeout(lookupTimer);
+  clearTimeout(leaveTimer);
+  if (active) active.showFloat = false;
+  active = undefined;
+  floating?.remove();
+  floating = undefined;
+}
+
+function enter(record: Badge): void {
+  clearTimeout(leaveTimer);
+  if (active === record) return;
+  if (probe) endProbe(false, probe.record === record);
+  record.badge.closest('button')?.removeAttribute('data-pl-reading');
+  dismiss();
+  active = record;
+  paint(record);
+  if (mode === 'hover') {
+    lookupTimer = setTimeout(() => {
+      if (active === record && document.hasFocus() && mode === 'hover' && !cached(record)) {
+        void lookup(record, 'hover');
+      }
+    }, 850);
+  }
+  hoverTimer = setTimeout(() => {
+    if (active === record) {
+      record.showFloat = true;
+      paint(record);
+    }
+  }, 350);
+}
+
+function leave(record: Badge): void {
+  if (active !== record) return;
+  clearTimeout(lookupTimer);
+  clearTimeout(hoverTimer);
+  clearTimeout(leaveTimer);
+  const close = () => {
+    if (active === record) {
+      dismiss();
+      schedule(true);
+    }
+  };
+  if ((floating || record.tip) && priced(record)) leaveTimer = setTimeout(close, 250);
+  else close();
+}
+
+function decorate(badge: HTMLElement, info: Award): void {
+  const chip = document.createElement('span');
+  chip.className = 'pl-rate';
+  const host: HTMLElement = badge.closest('button') ?? badge;
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  const record: Badge = { ...info, badge, chip, controller, details: null };
+  records.set(badge, record);
+  badge.classList.add('pl-fare');
+  badge.append(chip);
+  viewport?.observe(badge);
+  host.addEventListener(
+    'pointerenter',
+    (event) => {
+      if (event.isTrusted) enter(record);
+    },
+    options,
+  );
+  host.addEventListener('pointerleave', () => leave(record), options);
+  host.addEventListener(
+    'focus',
+    (event) => {
+      if (
+        event.isTrusted &&
+        document.hasFocus() &&
+        host.matches(':focus-visible') &&
+        Date.now() - lastKeyboard < 1500
+      ) {
+        enter(record);
+      }
+    },
+    options,
+  );
+  host.addEventListener('blur', () => leave(record), options);
+  host.addEventListener(
+    'keydown',
+    (event) => {
+      if (!event.isTrusted) return;
+      if (event.key === 'Escape') dismiss();
+      if (event.shiftKey && event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) void activatePrice(record);
+      }
+    },
+    { ...options, capture: true },
+  );
+  priceTarget(chip, record);
+}
+
+function remove(record: Badge): void {
+  if (probe?.record === record) endProbe();
+  if (active === record) dismiss();
+  viewport?.unobserve(record.badge);
+  record.controller.abort();
+  record.chip.remove();
+  record.tip?.remove();
+  record.badge.classList.remove('pl-fare');
+  records.delete(record.badge);
+}
+
+function scan(): void {
+  for (const record of records.values()) {
+    if (!current(record)) remove(record);
+  }
+  for (const badge of document.querySelectorAll<HTMLElement>(badgeSelector)) {
+    if (records.has(badge)) continue;
+    const info = queryFor(badge);
+    if (info) decorate(badge, info);
+  }
+  repaint();
+  schedule();
+}
+
+function element(node: Node): node is Element {
+  return node.nodeType === 1;
+}
+
+const owned = '.pl-summary,.pl-rate';
+function ownMutation(change: MutationRecord): boolean {
+  const { target } = change;
+  if ((element(target) ? target : target.parentElement)?.closest(owned)) return true;
+  return (
+    change.type === 'childList' &&
+    [...change.addedNodes, ...change.removedNodes].every(
+      (node) => element(node) && node.matches(owned),
+    )
+  );
+}
+
+const watch = new MutationObserver((changes) => {
+  if (changes.every(ownMutation)) return;
+  if (active) paint(active);
+  if (!scanTimer) {
+    scanTimer = setTimeout(() => {
+      scanTimer = undefined;
+      scan();
+    }, 100);
+  }
+});
+
+document.addEventListener(
+  'keydown',
+  (event) => {
+    if (event.isTrusted && event.key === 'Tab') lastKeyboard = Date.now();
+  },
+  true,
+);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    endProbe();
+    dismiss();
+  } else scan();
+});
+window.addEventListener('blur', () => endProbe());
+window.addEventListener(
+  'scroll',
+  () => {
+    endProbe();
+    if (floating) dismiss();
+    schedule(true);
+  },
+  { capture: true, passive: true },
+);
+window.addEventListener('resize', () => schedule(true));
+window.addEventListener('focus', () => schedule(true));
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.mode) {
+    const value: unknown = changes.mode.newValue;
+    mode = isMode(value) ? value : 'click';
+    endProbe();
+    dismiss();
+  }
+  if (changes.cleared) {
+    endProbe();
+    epoch++;
+    answers.clear();
+    pending.clear();
+    attempted.clear();
+    dismiss();
+    records.forEach((record) => {
+      record.details = null;
+      record.feeChecked = false;
+    });
+  }
+  repaint();
+  schedule(true);
+});
+
+void chrome.storage.local.get('mode').then((settings) => {
+  mode = isMode(settings.mode) ? settings.mode : 'click';
+  watch.observe(document.body, {
+    subtree: true,
+    childList: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['data-col-id', 'aria-describedby', 'data-state'],
+  });
+  schedule(true);
+  scan();
+  setInterval(() => {
+    if (document.hidden) return;
+    repaint();
+    if (pausedUntil && pausedUntil <= Date.now()) {
+      pausedUntil = 0;
+      schedule();
+    }
+  }, 30_000);
+});

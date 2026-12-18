@@ -1,79 +1,287 @@
-// No access to other Google pages or to any airline checkout.
-// Only an inactive comparison tab identified by the extension worker proceeds.
-(async()=>{
-  'use strict';
-  const ask=msg=>chrome.runtime.sendMessage(msg);
-  const job=await ask({type:'identify'}).catch(()=>null);
-  if (!job?.token || !PointLens.valid(job.q)) return;
-  const {token,q,until}=job;
-  let choice=job.choice, last='', since=0, stop=false, cabinMenu='closed';
-  async function end(error,offer){
-    if (stop) return;
-    stop=true;
-    await ask({type:'result',token,error,offer,page:globalThis.location?.href}).catch(()=>{});
-  }
-  const takeover=()=>end('cancelled');
-  // On navigation the new document can report visibility before Chrome
-  // finishes assigning it to the inactive tab. Only operate while hidden.
-  const startupUntil=Date.now()+1800;
-  let observedHidden=false;
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)takeover();});
-  for (const type of ['pointerdown','keydown']) document.addEventListener(type,e=>{if(e.isTrusted)takeover();},true);
-  async function step(){
-    if (stop) return;
-    if (Date.now()>until-3000) return end(choice?'unknown':'timeout');
-    if (!document.hidden) {
-      if (!observedHidden && !document.hasFocus?.() && Date.now()<startupUntil) {
-        setTimeout(()=>step().catch(()=>end('unknown')),150);
-        return;
-      }
-      return takeover();
+// Generated from src/ with npm run build. Edit the TypeScript source.
+"use strict";
+(() => {
+  // src/core.ts
+  var cabins = Object.freeze({
+    economy: "Economy",
+    premium: "Premium economy",
+    business: "Business",
+    first: "First"
+  });
+  var months = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+  var iata = (s) => typeof s === "string" && /^[A-Z]{3}$/.test(s) && s !== "ANY";
+  function day(value) {
+    const text = String(value || "").trim().replace(/\s+/g, " ");
+    let iso = text;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+      const m = text.match(/^(?:[a-z]+,? )?([a-z]+) (\d{1,2}),? (\d{4})$/i);
+      if (!m?.[1] || !m[2] || !m[3]) return null;
+      const month = months.indexOf(m[1].slice(0, 3).toLowerCase()) + 1;
+      if (!month) return null;
+      iso = [m[3], String(month).padStart(2, "0"), m[2].padStart(2, "0")].join("-");
     }
-    observedHidden=true;
-    const text=document.body?.innerText||'';
-    if (/unusual traffic|verify you are human|not a robot|before you continue to google/i.test(text) ||
-        document.querySelector('iframe[src*="recaptcha"]')) return end('blocked');
-    if (!choice && q.cabin==='premium' && cabinMenu!=='selected' &&
-        !FlightView.matchesQuery(document,q)) {
-      if (cabinMenu==='closed' && FlightView.matchesQuery(document,{...q,cabin:'economy'})) {
-        cabinMenu='open';
-        document.querySelector('[aria-label="Change seating class."]').closest('[role="combobox"]').click();
-      } else if (cabinMenu==='open') {
-        const options=document.querySelectorAll('[role="listbox"][aria-label="Select your preferred seating class."] [role="option"]');
-        const premium=[...options].find(n=>n.getClientRects().length && n.innerText.trim()===PointLens.cabins.premium);
-        if (premium) {
-          cabinMenu='selected';
-          premium.click();
+    const date = /* @__PURE__ */ new Date(iso + "T00:00:00Z");
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : null;
+  }
+  function stops(value) {
+    const text = String(value).trim();
+    if (/^(non[- ]?stop|direct)$/i.test(text)) return 0;
+    const m = text.match(/^([0-5])\s*stops?$/i);
+    return m ? Number(m[1]) : null;
+  }
+  function valid(value) {
+    if (!value || typeof value !== "object") return false;
+    const q = value;
+    return iata(q.from) && iata(q.to) && q.from !== q.to && typeof q.date === "string" && day(q.date) === q.date && typeof q.cabin === "string" && Object.hasOwn(cabins, q.cabin) && typeof q.stops === "number" && Number.isInteger(q.stops) && q.stops >= 0 && q.stops <= 5;
+  }
+
+  // src/fares.ts
+  var bookingSelector = 'button[aria-label^="Continue to book with "]';
+  var unsupported = /self.transfer|separate tickets|mixed cabin/i;
+  var flightLabel = /^From ([\d,]+(?:\.\d{1,2})?) US dollars?\. (Nonstop|[1-5][ -]stops?) flight with (.+?)\. Leaves .+? at (\d{1,2}:\d{2} [AP]M) on [A-Za-z]+, ([A-Za-z]+ \d{1,2}) and arrives .+?Select flight\.?$/i;
+  var bookingLabel = /^Continue to book with (.+?) for ([\d,]+(?:\.\d{1,2})?) US dollars?$/i;
+  function clean(value) {
+    return (value ?? "").replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/\s+/g, " ").trim();
+  }
+  function label(node) {
+    return clean(node?.getAttribute("aria-label"));
+  }
+  function rendered(node) {
+    return node.getClientRects().length > 0 && !node.closest("[hidden],[inert]") && node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+  }
+  function dollars(text) {
+    const amount = Number(text.replaceAll(",", ""));
+    return Number.isFinite(amount) && amount > 0 && amount < 1e6 ? amount : null;
+  }
+  function same(a, b) {
+    return clean(a).toLowerCase() === clean(b).toLowerCase();
+  }
+  function hasCabin(text, cabin) {
+    return same(clean(text).replace(/\s*\(.*$/, ""), cabins[cabin]);
+  }
+  var dayFormat = (month) => new Intl.DateTimeFormat("en-US", { month, day: "numeric", timeZone: "UTC" });
+  var longDay = dayFormat("long");
+  var shortDay = dayFormat("short");
+  function matchesQuery(doc, q) {
+    const first = (selector) => Array.from(doc.querySelectorAll(selector)).find(rendered);
+    if (first(
+      '[role="dialog"],[aria-modal="true"],[role="listbox"][aria-label="Select your preferred seating class."]'
+    )) {
+      return false;
+    }
+    const box = (name) => clean(
+      doc.querySelector('[aria-label="' + name + '."]')?.closest('[role="combobox"]')?.innerText
+    );
+    const track = first('[aria-label^="Track prices from "][aria-label*=" departing "]');
+    const departure = first('input[aria-label="Departure"]');
+    return label(first('input[aria-label^="Where from?"]')).endsWith(" " + q.from) && label(first('input[aria-label^="Where to?"]')).endsWith(" " + q.to) && box("Change ticket type") === "One way" && hasCabin(box("Change seating class"), q.cabin) && !!first('button[aria-label="1 passenger"],button[aria-label^="1 passenger,"]') && clean(departure?.value).endsWith(shortDay.format(new Date(q.date))) && (!track || label(track).endsWith("departing " + q.date));
+  }
+  function parseChoice(text, q) {
+    const description = clean(text);
+    const [, price, stopLabel, airline, time, date] = description.match(flightLabel) ?? [];
+    if (!price || !stopLabel || !airline || !time || date !== longDay.format(new Date(q.date)) || unsupported.test(description))
+      return null;
+    const rank = dollars(price);
+    const stops2 = stopLabel.toLowerCase() === "nonstop" ? 0 : parseInt(stopLabel, 10);
+    const carrier = airline.split(/\. Operated by /i, 1)[0]?.trim();
+    if (rank === null || stops2 > q.stops || !carrier || carrier.length > 100) return null;
+    const choice = { rank, stops: stops2, carrier, time };
+    if (q.cabin === "business" && stops2 === 0 && /\bFirst Class\b/i.test(description)) {
+      choice.firstClass = true;
+    }
+    return choice;
+  }
+  function choose(doc, q) {
+    if (!matchesQuery(doc, q)) return null;
+    let best = null;
+    for (const node of doc.querySelectorAll('[role="link"][aria-label^="From "]')) {
+      if (!rendered(node)) continue;
+      const choice = parseChoice(label(node), q);
+      if (!choice) continue;
+      if (!best || choice.rank < best.choice.rank || choice.rank === best.choice.rank && choice.stops < best.choice.stops) {
+        best = { node, choice };
+      }
+    }
+    return best;
+  }
+  function parseOffer(text, section) {
+    const [, sellerLabel, price] = clean(text).match(bookingLabel) ?? [];
+    if (!sellerLabel || !price || unsupported.test(sellerLabel)) return null;
+    const cash = dollars(price);
+    const [raw, ...parts] = sellerLabel.split(", ");
+    const seller = raw?.replace(/ airline$/i, "");
+    const fare = parts.join(", ");
+    if (cash === null || !seller || seller.length > 65 || fare.length > 80) return null;
+    const heading = clean(section).replace(/\s/g, "").toLowerCase();
+    if (!heading.startsWith("bookwith" + seller.replace(/\s/g, "").toLowerCase() + "airline"))
+      return null;
+    return { seller, fare, cash };
+  }
+  function selectedTrip(doc, q, choice) {
+    const [prefix = "", selected = ""] = clean(doc.body.innerText).split("Selected flights");
+    const trip = selected.split(/Book with points|Booking options|Book with /, 1)[0];
+    const cabin = prefix.match(/One way\s*(Premium economy|Economy|Business|First)\b/i)?.[1];
+    if (!trip || !cabin || !hasCabin(cabin, q.cabin) || !/\b1 passenger\b/.test(prefix) || unsupported.test(trip))
+      return null;
+    const [, day2, time] = trip.match(/\b([A-Za-z]{3} \d{1,2})\s+(\d{1,2}:\d{2} [AP]M)\b/) ?? [];
+    const stops2 = trip.match(/\b(nonstop|[1-5] stops?)\b/i)?.[1];
+    const route = new RegExp("\\b" + q.from + "\\s*[–—→-]\\s*" + q.to + "\\b");
+    if (day2 !== shortDay.format(new Date(q.date)) || time !== choice.time || !route.test(trip) || !stops2 || stops(stops2) !== choice.stops)
+      return null;
+    return trip;
+  }
+  function sellerCard(button, body) {
+    for (let node = button.parentElement; node && node !== body; node = node.parentElement) {
+      if (/Book with /i.test(node.innerText)) return node;
+    }
+    return null;
+  }
+  function directOffers(doc, q, choice) {
+    const trip = selectedTrip(doc, q, choice);
+    if (!trip) return [];
+    const firstInBusiness = q.cabin === "business" && choice.stops === 0 && choice.firstClass === true && /\bFirst Class\b/i.test(trip) && !/\b(?:Economy|Premium)\b/i.test(trip);
+    const carriers = choice.carrier.split(/, | and | \/ /);
+    const found = [];
+    for (const button of doc.querySelectorAll(bookingSelector)) {
+      if (!rendered(button) || button.closest('[aria-hidden="true"]') || button.disabled) continue;
+      const card = sellerCard(button, doc.body);
+      if (!card) continue;
+      const title = label(button);
+      const offer = parseOffer(title, card.innerText.split("\n", 2).join(" "));
+      if (!offer || !carriers.some((carrier) => same(carrier, offer.seller))) continue;
+      const cabin = offer.fare.match(/\b(Premium Economy|Economy|Business|First)\b/i)?.[1];
+      if (firstInBusiness && (cabin?.toLowerCase() === "first" || !offer.fare && / airline for /i.test(title) && card.querySelectorAll(bookingSelector).length === 1)) {
+        found.push({ ...offer, fare: offer.fare || "First Class", time: choice.time, stops: 0 });
+      } else if (cabin ? hasCabin(cabin, q.cabin) : q.cabin === "economy") {
+        found.push({ ...offer, time: choice.time, stops: choice.stops });
+      }
+    }
+    return found.sort((a, b) => a.cash - b.cash);
+  }
+
+  // src/flights.ts
+  var startupGraceMs = 1800;
+  var pollMs = 350;
+  var choiceStableMs = 1300;
+  var offerStableMs = 950;
+  function isSearchJob(value) {
+    if (!value || typeof value !== "object" || !("token" in value) || typeof value.token !== "string" || !value.token || !("until" in value) || typeof value.until !== "number" || !Number.isFinite(value.until) || !("q" in value) || !valid(value.q))
+      return false;
+    if (!("choice" in value)) return true;
+    const choice = value.choice;
+    return !!choice && typeof choice === "object" && "time" in choice && typeof choice.time === "string" && "carrier" in choice && typeof choice.carrier === "string" && "stops" in choice && typeof choice.stops === "number" && Number.isInteger(choice.stops) && choice.stops >= 0 && choice.stops <= value.q.stops && (!("firstClass" in choice) || typeof choice.firstClass === "boolean");
+  }
+  function changeCabin(state, q) {
+    if (state === "closed" && matchesQuery(document, { ...q, cabin: "economy" })) {
+      const picker = document.querySelector('[aria-label="Change seating class."]')?.closest('[role="combobox"]');
+      if (picker) {
+        picker.click();
+        return "open";
+      }
+    } else if (state === "open") {
+      const options = document.querySelectorAll(
+        '[role="listbox"][aria-label="Select your preferred seating class."] [role="option"]'
+      );
+      for (const option of options) {
+        if (option.getClientRects().length && option.innerText.trim() === cabins.premium) {
+          option.click();
+          return "selected";
         }
       }
-    } else if (!choice) {
-      const candidate=FlightView.choose(document,q);
-      if (candidate) {
-        const sig=JSON.stringify(candidate.choice);
-        if (sig!==last) {last=sig;since=Date.now();}
-        else if (Date.now()-since>=1300) {
-          choice=candidate.choice;
-          const answer=await ask({type:'select',token,choice,page:globalThis.location?.href});
-          if (stop || !document.hidden) return takeover();
-          if (!answer?.ok) return end('unknown');
-          // Select one result only. Never follow a booking or checkout button.
-          if (!candidate.node.isConnected || candidate.node.getAttribute('role')!=='link' ||
-             !FlightView.matchesQuery(document,q) ||
-             JSON.stringify(FlightView.parseChoice(candidate.node.getAttribute('aria-label'),q))!==sig)
-            return end('unknown');
-          candidate.node.click();
-          last='';
-        }
-      } else last='';
-    } else {
-      const offer=FlightView.directOffers(document,q,choice)[0];
-      if (offer) {
-        const sig=JSON.stringify(offer);
-        if (last!==sig){last=sig;since=Date.now();}
-        else if (Date.now()-since>=950) return end(null,offer);
-      } else last='';
     }
-    if(!stop) setTimeout(()=>step().catch(()=>end('unknown')),350);
+    return state;
   }
-  await step().catch(()=>end('unknown'));
+  async function compare(job) {
+    const { token, q, until } = job;
+    const startupUntil = Date.now() + startupGraceMs;
+    let stopped = false;
+    let observedHidden = false;
+    let cabinMenu = "closed";
+    let choice = job.choice;
+    let signature = "";
+    let since = 0;
+    function stable(next, duration) {
+      if (signature !== next) {
+        signature = next;
+        since = Date.now();
+        return false;
+      }
+      return Date.now() - since >= duration;
+    }
+    async function end(outcome) {
+      if (stopped) return;
+      stopped = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("pointerdown", onInput, true);
+      document.removeEventListener("keydown", onInput, true);
+      await chrome.runtime.sendMessage({
+        type: "result",
+        token,
+        ...outcome,
+        page: globalThis.location?.href
+      }).catch(() => void 0);
+    }
+    function onVisibility() {
+      if (!document.hidden) void end({ error: "cancelled" });
+    }
+    function onInput(event) {
+      if (event.isTrusted) void end({ error: "cancelled" });
+    }
+    function schedule(delay) {
+      if (!stopped) setTimeout(() => step().catch(() => end({ error: "unknown" })), delay);
+    }
+    async function step() {
+      if (stopped) return;
+      if (Date.now() > until - 3e3) return end({ error: choice ? "unknown" : "timeout" });
+      if (!document.hidden) {
+        if (!observedHidden && !document.hasFocus?.() && Date.now() < startupUntil) {
+          return schedule(150);
+        }
+        return end({ error: "cancelled" });
+      }
+      observedHidden = true;
+      const text = document.body?.innerText ?? "";
+      if (/unusual traffic|verify you are human|not a robot|before you continue to google/i.test(
+        text
+      ) || document.querySelector('iframe[src*="recaptcha"]')) {
+        return end({ error: "blocked" });
+      }
+      if (choice) {
+        const [offer] = directOffers(document, q, choice);
+        if (!offer) signature = "";
+        else if (stable(JSON.stringify(offer), offerStableMs)) return end({ error: null, offer });
+      } else if (q.cabin === "premium" && cabinMenu !== "selected" && !matchesQuery(document, q)) {
+        cabinMenu = changeCabin(cabinMenu, q);
+      } else {
+        const candidate = choose(document, q);
+        if (!candidate) signature = "";
+        else if (stable(JSON.stringify(candidate.choice), choiceStableMs)) {
+          const { node } = candidate;
+          choice = candidate.choice;
+          const answer = await chrome.runtime.sendMessage({
+            type: "select",
+            token,
+            choice: candidate.choice,
+            page: globalThis.location?.href
+          });
+          if (stopped || !document.hidden) return end({ error: "cancelled" });
+          if (!answer || typeof answer !== "object" || !("ok" in answer) || answer.ok !== true || !node.isConnected || node.getAttribute("role") !== "link" || !matchesQuery(document, q) || JSON.stringify(parseChoice(node.getAttribute("aria-label"), q)) !== signature) {
+            return end({ error: "unknown" });
+          }
+          node.click();
+          signature = "";
+        }
+      }
+      schedule(pollMs);
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("pointerdown", onInput, true);
+    document.addEventListener("keydown", onInput, true);
+    await step().catch(() => end({ error: "unknown" }));
+  }
+  async function start() {
+    const job = await chrome.runtime.sendMessage({ type: "identify" }).catch(() => null);
+    if (isSearchJob(job)) await compare(job);
+  }
+  void start();
 })();

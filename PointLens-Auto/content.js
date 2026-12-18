@@ -1,413 +1,684 @@
+// Generated from src/ with npm run build. Edit the TypeScript source.
+"use strict";
 (() => {
-  'use strict';
-  const P = globalThis.PointLens;
-  const badgeSelector = '[data-slot="cabin-price-badge"]';
-  const records=new Map(), answers=new Map(), pending=new Set();
-  let probe=null;
-  let mode='click',epoch=0,scanTimer,float,active,hoverTimer,lookupTimer,leaveTimer;
-  const attempted=new Set();
-  let queueTimer,settleUntil=0,waitUntil=0,pausedUntil=0;
-  const viewport=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
-    for(const entry of entries) {
-      const r=records.get(entry.target);
-      if(r) r.inView=entry.isIntersecting && entry.intersectionRatio>0;
+  // src/types.ts
+  function isMode(value) {
+    return value === "click" || value === "hover" || value === "visible" || value === "off";
+  }
+
+  // src/core.ts
+  var cabins = Object.freeze({
+    economy: "Economy",
+    premium: "Premium economy",
+    business: "Business",
+    first: "First"
+  });
+  var months = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+  var iata = (s) => typeof s === "string" && /^[A-Z]{3}$/.test(s) && s !== "ANY";
+  function day(value) {
+    const text = String(value || "").trim().replace(/\s+/g, " ");
+    let iso = text;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+      const m = text.match(/^(?:[a-z]+,? )?([a-z]+) (\d{1,2}),? (\d{4})$/i);
+      if (!m?.[1] || !m[2] || !m[3]) return null;
+      const month = months.indexOf(m[1].slice(0, 3).toLowerCase()) + 1;
+      if (!month) return null;
+      iso = [m[3], String(month).padStart(2, "0"), m[2].padStart(2, "0")].join("-");
     }
-    schedule();
-  },{threshold:[0,0.01]}):null;
+    const date = /* @__PURE__ */ new Date(iso + "T00:00:00Z");
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : null;
+  }
+  function points(value) {
+    const match = String(value).trim().match(/^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*([km])?(?:\s*(?:pts?\.?|points|miles))?$/i);
+    if (!match?.[1]) return null;
+    const n = Number(match[1].replaceAll(",", "") + "." + (match[2] || "0")) * (match[3] ? match[3].toLowerCase() === "k" ? 1e3 : 1e6 : 1);
+    return n >= 1 && n <= 1e8 ? Math.round(n) : null;
+  }
+  function stops(value) {
+    const text = String(value).trim();
+    if (/^(non[- ]?stop|direct)$/i.test(text)) return 0;
+    const m = text.match(/^([0-5])\s*stops?$/i);
+    return m ? Number(m[1]) : null;
+  }
+  function fee(value) {
+    const s = String(value).replace(/\s+/g, " ").trim().replace(/^\+\s*/, "");
+    const m = s.match(
+      /^(?:US\$\s*|USD\s*\$?\s*|\$?\s*(?=[\d,.]+\s*USD$))(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?:\s*USD)?$/i
+    );
+    if (!m?.[1]) return null;
+    const n = Number(m[1].replaceAll(",", "") + "." + (m[2] || "0"));
+    return n < 1e6 ? n : null;
+  }
+  function valid(value) {
+    if (!value || typeof value !== "object") return false;
+    const q = value;
+    return iata(q.from) && iata(q.to) && q.from !== q.to && typeof q.date === "string" && day(q.date) === q.date && typeof q.cabin === "string" && Object.hasOwn(cabins, q.cabin) && typeof q.stops === "number" && Number.isInteger(q.stops) && q.stops >= 0 && q.stops <= 5;
+  }
+  function key(q) {
+    return [q.from, q.to, q.date, q.cabin, q.stops].join("/");
+  }
+  var money = (n) => n.toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: Number.isInteger(n) ? 0 : 2,
+    maximumFractionDigits: 2
+  });
+  var cpp = (cash, fees, pts) => (Math.round(cash * 100) - Math.round((fees ?? 0) * 100)) / pts;
+
+  // src/content/awards.ts
+  var badgeSelector = '[data-slot="cabin-price-badge"]';
+  function queryFor(badge) {
+    const row = badge.closest("tr");
+    if (!row) return;
+    const cell = (name) => row.querySelector(`td[data-col-id="${name}"]`);
+    const airport = (name) => cell(name)?.querySelector('[data-slot="airport-code-badge"]')?.textContent?.trim();
+    const q = {
+      from: airport("departs"),
+      to: airport("arrives"),
+      date: day(cell("date")?.textContent),
+      cabin: badge.closest("td")?.getAttribute("data-col-id"),
+      stops: stops(badge.children[0]?.textContent)
+    };
+    const amount = points(badge.children[1]?.textContent);
+    if (!valid(q) || !amount) return;
+    const program = cell("source")?.textContent?.trim() ?? "";
+    const route = key(q);
+    return { q, points: amount, key: route, id: JSON.stringify([route, program, amount]) };
+  }
+  var wrapper = "[data-reka-popper-content-wrapper]";
+  function tooltipRow(badge) {
+    const ids = (badge.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+    const root = badge.closest("button")?.querySelector(wrapper) ?? ids.map((id) => document.getElementById(id)).map((node) => node?.closest(wrapper) ?? node).find((node) => node?.querySelector(".simple-tooltip__row,[data-dismissable-layer]"));
+    if (!root) return;
+    return root.querySelector(".simple-tooltip__row") ?? Array.from(root.querySelectorAll("[data-dismissable-layer] > span")).find(
+      (node) => !node.classList.contains("pl-summary") && /[0-9]\s*(?:pts?\.?|points|miles)$/i.test(
+        node.firstElementChild?.textContent?.trim() ?? ""
+      )
+    );
+  }
+  function confirmedFee(row) {
+    const raw = row.children[1]?.textContent ?? "";
+    const missing = /unknown|unavailable|not (?:available|provided|reported|included)/i;
+    const siblingWarning = Array.from(row.parentElement?.children ?? []).some(
+      (node) => !node.classList.contains("pl-summary") && /(?:taxes|fees).{0,16}(?:unknown|unavailable|not (?:available|provided|reported|included))/i.test(
+        node.textContent ?? ""
+      )
+    );
+    if (missing.test(row.textContent ?? "") || siblingWarning) return null;
+    if (/^\+?\s*(?:no (?:award |additional )?(?:fees|taxes (?:or|and) fees)|fees waived)\s*$/i.test(raw)) {
+      return 0;
+    }
+    const amount = fee(raw);
+    return amount !== null && amount > 0 ? amount : null;
+  }
+  function readTooltip(award) {
+    const { badge } = award;
+    if (badge.getAttribute("data-state") === "closed") return null;
+    const row = tooltipRow(badge);
+    if (!row || queryFor(badge)?.id !== award.id) return null;
+    const exact = points(row.children[0]?.textContent);
+    const compact = badge.children[1]?.textContent?.trim().match(/(?:\.(\d+))?([km])$/i);
+    const unit = compact ? (/m/i.test(compact[2] ?? "") ? 1e6 : 1e3) / 10 ** (compact[1]?.length ?? 0) : 1;
+    if (!exact || Math.abs(exact - award.points) > unit / 2) return null;
+    award.details = { points: exact, fee: confirmedFee(row) };
+    return row;
+  }
+
+  // src/content/presentation.ts
+  var problems = {
+    unknown: "No matching airline seller confirmed.",
+    timeout: "No matching fare confirmed in time.",
+    blocked: "Google Flights unavailable or needs verification. Searches paused for 15 minutes.",
+    cancelled: "The comparison tab became active. Leave it in the background and retry.",
+    closed: "The comparison tab closed before a fare was confirmed. Click Retry to check again.",
+    inactive: "Return to this Seats.aero tab and click Retry.",
+    busy: "Another lookup just started. Try again shortly.",
+    invalid: "Check the airports and date.",
+    failed: "Search unavailable. Check Google Flights site access.",
+    off: "Searches paused in PointLens.",
+    missing: "The Google Flights comparison link is unavailable.",
+    expired: "Click Retry for a fresh comparison."
+  };
+  function displayFor(award, state) {
+    const { entry, mode: mode2, pending: pending2, attempted: attempted2, paused } = state;
+    if (entry && "offer" in entry) {
+      const { offer } = entry;
+      const fee2 = award.details?.fee ?? null;
+      const points2 = award.details?.points ?? award.points;
+      const cents = cpp(offer.cash, fee2, points2).toFixed(2) + "¢";
+      const feeText = fee2 == null ? "before fees · USD fee unavailable" : `after ${money(fee2)} in award fees`;
+      const stops2 = offer.stops === 0 ? "Nonstop" : `${offer.stops} ${offer.stops === 1 ? "stop" : "stops"}`;
+      return {
+        label: fee2 == null ? cents + "*" : cents,
+        status: "priced",
+        lines: [
+          `${money(offer.cash)} USD · ${offer.seller}`,
+          `${cents}/pt · ${feeText}`,
+          [offer.time, stops2, offer.fare || cabins[award.q.cabin]].join(" · "),
+          award.linkError ? "Could not open Google Flights. Try again." : "Open Google Flights · flight may differ"
+        ]
+      };
+    }
+    if (mode2 === "off") return { label: "Off", status: "empty", lines: [problems.off] };
+    if (pending2) {
+      return {
+        label: "…",
+        status: "loading",
+        lines: ["Checking Google Flights…", "Looking for an airline seller in USD."]
+      };
+    }
+    if (mode2 === "visible" && paused) {
+      return { label: "Pause", status: "empty", lines: [problems.blocked] };
+    }
+    if (entry) {
+      return {
+        label: entry.error === "blocked" ? "Pause" : "Retry",
+        status: "empty",
+        lines: [problems[entry.error] ?? problems.failed, "No price used."]
+      };
+    }
+    if (mode2 === "visible") {
+      if (attempted2) return { label: "Retry", status: "empty", lines: [problems.expired] };
+      return {
+        label: "¢/pt",
+        status: "ready",
+        lines: ["Queued for Google Flights.", "Visible awards are checked one at a time."]
+      };
+    }
+    return {
+      label: mode2 === "click" ? "Check $" : "¢/pt",
+      status: "ready",
+      lines: [
+        mode2 === "hover" ? "Hover to compare a cash fare." : "Click Check $ to compare a cash fare.",
+        "One Google Flights tab will open in the background."
+      ]
+    };
+  }
+
+  // src/content.ts
+  var records = /* @__PURE__ */ new Map();
+  var answers = /* @__PURE__ */ new Map();
+  var pending = /* @__PURE__ */ new Set();
+  var attempted = /* @__PURE__ */ new Set();
+  var mode = "click";
+  var epoch = 0;
+  var probe;
+  var active;
+  var floating;
+  var queueTimer;
+  var scanTimer;
+  var hoverTimer;
+  var lookupTimer;
+  var leaveTimer;
+  var settleUntil = 0;
+  var waitUntil = 0;
+  var pausedUntil = 0;
+  var lastKeyboard = 0;
+  function current(record) {
+    return record.badge.isConnected && record.chip.isConnected && records.get(record.badge) === record && queryFor(record.badge)?.id === record.id;
+  }
+  function cached(record) {
+    const entry = answers.get(record.key);
+    return entry && entry.expires > Date.now() ? entry : void 0;
+  }
+  function priced(record) {
+    const entry = cached(record);
+    return !!entry && "offer" in entry;
+  }
+  var viewport = typeof IntersectionObserver === "function" ? new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const record = records.get(entry.target);
+        if (record) record.inView = entry.isIntersecting && entry.intersectionRatio > 0;
+      }
+      schedule();
+    },
+    { threshold: [0, 0.01] }
+  ) : null;
   function canStart() {
-    return mode==='visible' && !document.hidden && document.hasFocus();
+    return mode === "visible" && !document.hidden && document.hasFocus();
   }
-  function schedule(settle=false) {
-    if(settle) settleUntil=Date.now()+400;
-    if(!canStart() || queueTimer) return;
-    queueTimer=setTimeout(nextVisible,Math.max(70,settleUntil-Date.now()));
+  function schedule(settle = false) {
+    if (settle) settleUntil = Date.now() + 400;
+    if (!canStart() || queueTimer) return;
+    queueTimer = setTimeout(nextVisible, Math.max(70, settleUntil - Date.now()));
   }
-  function position(r) {
-    if((viewport && !r.inView) || !r.badge.isConnected || !r.chip.isConnected || records.get(r.badge)!==r) return;
-    const a=r.badge.getBoundingClientRect();
-    if(a.width<=0 || a.height<=0 || a.bottom<=0 || a.right<=0 || a.top>=innerHeight || a.left>=innerWidth) return;
-    if(r.badge.checkVisibility?.({checkOpacity:true,checkVisibilityCSS:true})===false) return;
-    if(queryFor(r.badge)?.id===r.id) return {r,top:a.top,left:a.left};
+  function position(record) {
+    if (viewport && !record.inView || !current(record)) return;
+    const rect = record.badge.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.right <= 0 || rect.top >= innerHeight || rect.left >= innerWidth)
+      return;
+    if (record.badge.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false)
+      return;
+    return rect;
   }
   function nextVisible() {
-    queueTimer=null;
-    if(!canStart()) return;
-    if(Date.now()<settleUntil) return schedule();
-    // Rebuild the shortlist after each response. Scrolling and sorting can
-    // remove rows or reuse the same badge for a completely different fare.
-    const rows=[];
-    for(const r of records.values()) {
-      const wantCash=!attempted.has(r.key) && !value(r).entry;
-      const wantFee=!r.feeChecked && r.award?.fee==null &&
-        (r.badge.hasAttribute('data-grace-area-trigger') || !!r.badge.closest('button.st-cabin-badge-host'));
-      if(!wantCash && !wantFee) continue;
-      const pos=position(r);
-      if(pos) rows.push({...pos,wantCash,wantFee});
+    queueTimer = void 0;
+    if (!canStart()) return;
+    if (Date.now() < settleUntil) return schedule();
+    const rows = [];
+    for (const record of records.values()) {
+      const { badge } = record;
+      const wantCash = !attempted.has(record.key) && !cached(record);
+      const wantFee = !record.feeChecked && record.details?.fee == null && (badge.hasAttribute("data-grace-area-trigger") || !!badge.closest("button.st-cabin-badge-host"));
+      if (!wantCash && !wantFee) continue;
+      const rect = position(record);
+      if (rect) rows.push({ record, top: rect.top, left: rect.left, wantCash, wantFee });
     }
-    rows.sort((a,b)=>a.top-b.top || a.left-b.left);
-    // Local award fees belong to individual badges. Only cash searches share a key.
-    const cash=rows.find(item=>item.wantCash);
-    if(cash && !pending.size && pausedUntil<=Date.now()) {
-      if(Date.now()>=waitUntil) lookup(cash.r,'visible');
-      else if(!queueTimer) queueTimer=setTimeout(nextVisible,waitUntil-Date.now());
+    rows.sort((a, b) => a.top - b.top || a.left - b.left);
+    const cash = rows.find((item) => item.wantCash);
+    if (cash && !pending.size && pausedUntil <= Date.now()) {
+      if (Date.now() >= waitUntil) void lookup(cash.record, "visible");
+      else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
     }
-    if(probe || active) return;
-    const fee=rows.find(({wantFee,r})=>wantFee && r.badge.getAttribute('data-state')==='closed' &&
-      !r.badge.closest('button')?.contains(document.activeElement));
-    if(fee && !document.querySelector('[data-grace-area-trigger][data-state$="open"],[role="dialog"][aria-modal="true"]'))
-      readVisibleFee(fee.r);
-  }
-  const el = (tag,text,cls) => {
-    const node = document.createElement(tag);
-    if (text) node.textContent=text;
-    if (cls) node.className=cls;
-    return node;
-  };
-  function tell(node,text) {
-    if (node.textContent !== text) node.textContent=text;
-  }
-  function queryFor(badge) {
-    const row = badge.closest('tr');
-    if (!row) return;
-    const col = name => row.querySelector('td[data-col-id="'+name+'"]');
-    const airport = name => col(name)?.querySelector('[data-slot="airport-code-badge"]')?.textContent.trim();
-    const q = {
-      from:airport('departs'), to:airport('arrives'), date:P.day(col('date')?.textContent),
-      cabin:badge.closest('td')?.getAttribute('data-col-id'), stops:P.stops(badge.children[0]?.textContent)
-    };
-    const points = P.points(badge.children[1]?.textContent);
-    if (!P.valid(q) || !points) return;
-    const program = col('source')?.textContent.trim() || '';
-    const key = P.key(q);
-    return {q,points,key,id:JSON.stringify([key,program,points])};
-  }
-  const problems={
-    unknown:'No matching airline seller confirmed.',timeout:'No matching fare confirmed in time.',
-    blocked:'Google Flights unavailable or needs verification. Searches paused for 15 minutes.',
-    cancelled:'The comparison tab became active. Leave it in the background and retry.',
-    closed:'The comparison tab closed before a fare was confirmed. Click Retry to check again.',
-    inactive:'Return to this Seats.aero tab and click Retry.',
-    busy:'Another lookup just started. Try again shortly.',
-    invalid:'Check the airports and date.',failed:'Search unavailable. Check Google Flights site access.',
-    off:'Searches paused in PointLens.'
-  };
-  function value(r) {
-    const cached=answers.get(r.key);
-    const entry=cached?.expires>Date.now()?cached:null;
-    const offer=entry?.offer, seen=r.award;
-    const points=seen?.points || r.points, charge=seen?.fee??null;
-    const cents=offer?P.cpp(offer.cash,charge,points).toFixed(2)+'¢':'';
-    return {charge,cents,offer,entry};
-  }
-  function state(r,v) {
-    if (v.cents) return [v.cents+(v.charge==null?'*':''),'priced'];
-    if (mode==='off') return ['Off','empty'];
-    if (pending.has(r.key)) return ['…','loading'];
-    if (mode==='visible' && pausedUntil>Date.now()) return ['Pause','empty'];
-    if (v.entry?.error) return [v.entry.error==='blocked'?'Pause':'Retry','empty'];
-    if (mode==='visible' && attempted.has(r.key)) return ['Retry','empty'];
-    return [mode==='click'?'Check $':'¢/pt','ready'];
-  }
-  function detail(r,v) {
-    const {offer,entry}=v;
-    if (!offer) {
-      if (mode==='off') return [problems.off];
-      if (pending.has(r.key)) return ['Checking Google Flights…','Looking for an airline seller in USD.'];
-      if (mode==='visible' && pausedUntil>Date.now()) return [problems.blocked];
-      if (entry?.error) return [problems[entry.error]||problems.failed,'No price used.'];
-      if (mode==='visible') return attempted.has(r.key)?['Click Retry for a fresh comparison.']:
-        ['Queued for Google Flights.','Visible awards are checked one at a time.'];
-      return [mode==='hover'?'Hover to compare a cash fare.':'Click Check $ to compare a cash fare.',
-        'One Google Flights tab will open in the background.'];
+    if (probe || active) return;
+    const fee2 = rows.find(
+      ({ wantFee, record: { badge } }) => wantFee && badge.getAttribute("data-state") === "closed" && !badge.closest("button")?.contains(document.activeElement)
+    );
+    if (fee2 && !document.querySelector(
+      '[data-grace-area-trigger][data-state$="open"],[role="dialog"][aria-modal="true"]'
+    )) {
+      readVisibleFee(fee2.record);
     }
-    const fee=v.charge==null?'before fees · USD fee unavailable':'after '+P.money(v.charge)+' in award fees';
-    const stops=offer.stops===0?'Nonstop':offer.stops+(offer.stops===1?' stop':' stops');
-    const description=[offer.time,stops,offer.fare||P.cabins[r.q.cabin]].join(' · ');
-    return [P.money(offer.cash)+' USD · '+offer.seller,v.cents+'/pt · '+fee,description,
-      r.linkError?'Could not open Google Flights. Try again.':'Open Google Flights · flight may differ'];
   }
-  async function lookup(r,trigger) {
-    if (pending.has(r.key) || mode==='off' || !r.badge.isConnected ||
-        queryFor(r.badge)?.id!==r.id || document.hidden || value(r).offer) return;
-    const curr=epoch;
-    pending.add(r.key);repaint();
+  async function lookup(record, trigger) {
+    const { key: key2, q } = record;
+    if (pending.has(key2) || mode === "off" || document.hidden || !current(record) || priced(record))
+      return;
+    const generation = epoch;
+    pending.add(key2);
+    repaint();
     let result;
-    try { result=await chrome.runtime.sendMessage({type:'lookup',trigger,q:r.q}); }
-    catch { result={error:'failed'}; }
-    if (curr!==epoch) return;
-    pending.delete(r.key);
-    if (mode==='visible' && result?.error==='busy') {
-      // The worker has not sent a search. Another tab may own the lookup.
-      waitUntil=Date.now()+(result.waitMs||1200);
-    } else if (result?.error!=='off') {
-      if (trigger==='visible') attempted.add(r.key);
-      if (result?.error==='blocked') pausedUntil=result.until || Date.now()+900000;
-      if (!result?.offer) result={error:result?.error||'unknown',expires:Date.now()+60000};
-      answers.set(r.key,result);
+    try {
+      result = await chrome.runtime.sendMessage({ type: "lookup", trigger, q }) ?? {
+        error: "unknown"
+      };
+    } catch {
+      result = { error: "failed" };
+    }
+    if (generation !== epoch) return;
+    pending.delete(key2);
+    if (result.error === "busy" && mode === "visible") {
+      waitUntil = Date.now() + (result.waitMs || 1200);
+    } else if (result.error !== "off") {
+      if (trigger === "visible") attempted.add(key2);
+      if (result.offer) {
+        answers.set(key2, result);
+      } else {
+        if (result.error === "blocked") pausedUntil = result.until || Date.now() + 9e5;
+        answers.set(key2, { error: result.error, expires: Date.now() + 6e4 });
+      }
     }
     repaint();
     schedule();
   }
-  function readTooltip(r) {
-    const ids=(r.badge.getAttribute('aria-describedby')||'').trim().split(/\s+/).filter(Boolean);
-    const root = r.badge.closest('button')?.querySelector('[data-reka-popper-content-wrapper]') ||
-      ids.map(id=>document.getElementById(id)).map(n=>n?.closest('[data-reka-popper-content-wrapper]')||n)
-        .find(n=>n?.querySelector('.simple-tooltip__row,[data-dismissable-layer]'));
-    if(!root || r.badge.getAttribute('data-state')==='closed' || queryFor(r.badge)?.id!==r.id) return null;
-    // Explore uses a plain flex row, Quick Compare may also have a named row.
-    // Only attach to the visible row whose first child holds the award points.
-    const row = root?.querySelector('.simple-tooltip__row') ||
-      Array.from(root?.querySelectorAll('[data-dismissable-layer] > span') || []).find(node=>
-        !node.classList.contains('pl-summary') && /[0-9]\s*(?:pts?\.?|points|miles)$/i.test(node.firstElementChild?.textContent.trim() || ''));
-    if (!row) return null;
-    const pts = P.points(row.children[0]?.textContent);
-    // Use the precision of the abbreviated badge, e.g. 36.3k for 36,250.
-    const compact=r.badge.children[1]?.textContent.trim().match(/(?:\.(\d+))?([km])$/i);
-    const unit=compact ? (/m/i.test(compact[2])?1e6:1000)/10**(compact[1]?.length||0) : 1;
-    if(!pts || Math.abs(pts-r.points)>unit/2) return null;
-    const raw=row.children[1]?.textContent;
-    const unknown=/unknown|unavailable|not (?:available|provided|reported|included)/i.test(row.textContent) ||
-      [...row.parentElement.children].some(node=>!node.classList.contains('pl-summary') &&
-        /(?:taxes|fees).{0,16}(?:unknown|unavailable|not (?:available|provided|reported|included))/i.test(node.textContent));
-    const fee=unknown?null:P.fee(raw);
-    // A zero can be a placeholder for unreported taxes. Require an explicit waiver.
-    const waived=/^\+?\s*(?:no (?:award |additional )?(?:fees|taxes (?:or|and) fees)|fees waived)\s*$/i.test(raw||'');
-    r.award={points:pts,fee:!unknown && waived ? 0 : (fee>0?fee:null)};
-    return row;
-  }
-  function endProbe(completed=false,keepOpen=false) {
-    if(!probe) return;
-    const {r,host,timer,moved}=probe;
-    probe=null;
+  function endProbe(completed = false, keepOpen = false) {
+    if (!probe) return;
+    const { record, host, timer, moved } = probe;
+    probe = void 0;
     clearTimeout(timer);
-    r.feeChecked=completed;
-    if(!keepOpen && r.badge.isConnected) {
-      if(moved) r.badge.dispatchEvent(new PointerEvent('pointerleave',{pointerType:'mouse'}));
-      r.badge.dispatchEvent(new FocusEvent('blur'));
+    record.feeChecked = completed;
+    if (!keepOpen && record.badge.isConnected) {
+      if (moved)
+        record.badge.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+      record.badge.dispatchEvent(new FocusEvent("blur"));
     }
-    // Let the native closing transition finish without flashing a tooltip.
-    const restore=()=>{if(probe?.host!==host) host.removeAttribute('data-pl-reading');};
-    if(keepOpen) restore(); else setTimeout(restore,180);
+    const restore = () => {
+      if (probe?.host !== host) host.removeAttribute("data-pl-reading");
+    };
+    if (keepOpen) restore();
+    else setTimeout(restore, 180);
     schedule();
   }
-  function readVisibleFee(r) {
-    const host=r.badge.closest('button');
-    if(!host || typeof FocusEvent!=='function') return;
-    const job=probe={r,host,start:Date.now(),moved:false};
-    host.setAttribute('data-pl-reading','');
-    // Notify only the site's tooltip trigger. Never focus or click a control.
-    r.badge.dispatchEvent(new FocusEvent('focus'));
+  function readVisibleFee(record) {
+    const { badge } = record;
+    const host = badge.closest("button");
+    if (!host || typeof FocusEvent !== "function") return;
+    const job = { record, host, start: Date.now(), moved: false };
+    probe = job;
+    host.setAttribute("data-pl-reading", "");
+    badge.dispatchEvent(new FocusEvent("focus"));
     function check() {
-      if(probe!==job) return;
-      if(!canStart() || active || !position(r)) return endProbe(false,active===r);
-      const row=readTooltip(r);
-      const age=Date.now()-job.start;
-      if(r.award?.fee!=null || (row && age>=250) || age>=1100) {
+      if (probe !== job) return;
+      if (!canStart() || active || !position(record)) return endProbe(false, active === record);
+      const row = readTooltip(record);
+      const age = Date.now() - job.start;
+      if (record.details?.fee != null || row && age >= 250 || age >= 1100) {
         endProbe(true);
-        paint(r);
+        paint(record);
         return;
       }
-      // Some tooltips are pointer-only. Use a single local notification.
-      if(!row && !job.moved && age>=100 && typeof PointerEvent==='function') {
-        job.moved=true;
-        const box=r.badge.getBoundingClientRect();
-        r.badge.dispatchEvent(new PointerEvent('pointermove',{pointerType:'mouse',
-          clientX:box.left+box.width/2,clientY:box.top+box.height/2}));
+      if (!row && !job.moved && age >= 100 && typeof PointerEvent === "function") {
+        job.moved = true;
+        const rect = badge.getBoundingClientRect();
+        badge.dispatchEvent(
+          new PointerEvent("pointermove", {
+            pointerType: "mouse",
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2
+          })
+        );
       }
-      job.timer=setTimeout(check,40);
+      job.timer = setTimeout(check, 40);
     }
-    job.timer=setTimeout(check,35);
+    job.timer = setTimeout(check, 35);
   }
-  async function activatePrice(r) {
-    if(document.hidden || r.opening || !r.badge.isConnected || records.get(r.badge)!==r ||
-       queryFor(r.badge)?.id!==r.id) return;
-    const {entry,offer}=value(r);
-    if(!offer) return lookup(r,'click');
-    r.opening=true;
+  async function activatePrice(record) {
+    if (document.hidden || record.opening || !current(record)) return;
+    const entry = cached(record);
+    if (!entry || !("offer" in entry)) return lookup(record, "click");
+    record.opening = true;
     try {
-      const response=await chrome.runtime.sendMessage({type:'openComparison',q:r.q,expires:entry.expires});
-      if(response?.error==='expired' && answers.get(r.key)===entry) {
-        answers.delete(r.key);
-        return lookup(r,'click');
+      const response = await chrome.runtime.sendMessage(
+        { type: "openComparison", q: record.q, expires: entry.expires }
+      );
+      if (response?.error === "expired" && answers.get(record.key) === entry) {
+        answers.delete(record.key);
+        return lookup(record, "click");
       }
-      r.linkError=!response?.ok;
-    } catch { r.linkError=true; }
-    finally { r.opening=false;paint(r); }
+      record.linkError = !response?.ok;
+    } catch {
+      record.linkError = true;
+    } finally {
+      record.opening = false;
+      paint(record);
+    }
   }
-  function priceTarget(node,r) {
-    // Do not let the enclosing Seats.aero award button handle a price click.
-    node.addEventListener('pointerdown',e=>{e.stopPropagation();if(e.button===0)e.preventDefault();});
-    node.addEventListener('click',e=>{
-      e.preventDefault();e.stopPropagation();
-      if(e.isTrusted) activatePrice(r);
+  function priceTarget(node, record) {
+    node.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+      if (event.button === 0) event.preventDefault();
+    });
+    node.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.isTrusted) void activatePrice(record);
     });
   }
-  function summary(container,lines,r,priced) {
-    const signature = lines.join('\n');
+  function summary(container, display, record) {
+    const { lines } = display;
+    const signature = lines.join("\n");
     if (container.dataset.summary === signature) return;
-    container.dataset.summary=signature;
-    const first=el('strong',lines[0]);
-    if(priced) {
-      first.className='pl-price';
-      first.setAttribute('role','link');
-      first.setAttribute('aria-label',lines[0]+'. Open Google Flights in a new tab.');
-      first.tabIndex=0;
-      priceTarget(first,r);
-      first.addEventListener('keydown',e=>{
-        if(e.key!=='Enter' || !e.isTrusted) return;
-        e.preventDefault();e.stopPropagation();
-        if(!e.repeat) activatePrice(r);
+    container.dataset.summary = signature;
+    const first = document.createElement("strong");
+    first.textContent = lines[0];
+    if (display.status === "priced") {
+      first.className = "pl-price";
+      first.setAttribute("role", "link");
+      first.setAttribute("aria-label", lines[0] + ". Open Google Flights in a new tab.");
+      first.tabIndex = 0;
+      priceTarget(first, record);
+      first.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" || !event.isTrusted) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) void activatePrice(record);
       });
     }
-    container.replaceChildren(first,...lines.slice(1).map(line=>el('span',line)));
+    const rest = lines.slice(1).map((line) => {
+      const span = document.createElement("span");
+      span.textContent = line;
+      return span;
+    });
+    container.replaceChildren(first, ...rest);
   }
-  function paint(r) {
-    if (!r.badge.isConnected || !r.chip.isConnected) return;
-    const row = probe?.r===r?null:readTooltip(r);
-    const v = value(r);
-    const [text,status] = state(r,v);
-    tell(r.chip,text);
-    r.chip.dataset.status=status;
-    const lines=detail(r,v);
-    r.chip.setAttribute('aria-label',lines.join('. ')+(v.offer?'. Shift Enter opens Google Flights in a new tab.':'. Shift Enter to check.'));
+  function showFloating(record, display) {
+    if (!floating) {
+      floating = document.createElement("div");
+      floating.className = "pl-float pl-summary";
+      floating.setAttribute("role", "tooltip");
+      floating.addEventListener("pointerenter", () => clearTimeout(leaveTimer));
+      floating.addEventListener("pointerleave", () => leave(record));
+      floating.addEventListener("focusin", () => clearTimeout(leaveTimer));
+      floating.addEventListener("focusout", () => leave(record));
+      floating.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") dismiss();
+      });
+      document.body.append(floating);
+    }
+    summary(floating, display, record);
+    floating.classList.toggle("pl-interactive", display.status === "priced");
+    const a = record.badge.getBoundingClientRect();
+    const b = floating.getBoundingClientRect();
+    floating.style.left = Math.max(6, Math.min(innerWidth - b.width - 6, a.left + (a.width - b.width) / 2)) + "px";
+    floating.style.top = (a.top > b.height + 12 ? a.top - b.height - 7 : a.bottom + 7) + "px";
+  }
+  function paint(record) {
+    const { badge, chip, key: key2 } = record;
+    if (!badge.isConnected || !chip.isConnected) return;
+    const row = probe?.record === record ? null : readTooltip(record);
+    const display = displayFor(record, {
+      entry: cached(record),
+      mode,
+      pending: pending.has(key2),
+      paused: pausedUntil > Date.now(),
+      attempted: attempted.has(key2)
+    });
+    if (chip.textContent !== display.label) chip.textContent = display.label;
+    chip.dataset.status = display.status;
+    const hint = display.status === "priced" ? ". Shift Enter opens Google Flights in a new tab." : ". Shift Enter to check.";
+    chip.setAttribute("aria-label", display.lines.join(". ") + hint);
     if (row) {
-      if (r.tip?.parentNode !== row.parentNode) {
-        r.tip?.remove();
-        r.tip=el('span',null,'pl-summary');
-        row.after(r.tip);
+      if (!record.tip || record.tip.parentNode !== row.parentNode) {
+        record.tip?.remove();
+        record.tip = document.createElement("span");
+        record.tip.className = "pl-summary";
+        row.after(record.tip);
       }
-      summary(r.tip,lines,r,!!v.offer);
-    } else if (r.tip) {
-      r.tip.remove();
-      r.tip=null;
+      summary(record.tip, display, record);
+    } else if (record.tip) {
+      record.tip.remove();
+      delete record.tip;
     }
-    if (active !== r) return;
-    if (row || !r.showFloat) { float?.remove(); float=null; return; }
-    if (!float) {
-      float=el('div',null,'pl-float pl-summary');
-      float.setAttribute('role','tooltip');
-      float.addEventListener('pointerenter',()=>clearTimeout(leaveTimer));
-      float.addEventListener('pointerleave',()=>leave(r));
-      float.addEventListener('focusin',()=>clearTimeout(leaveTimer));
-      float.addEventListener('focusout',()=>leave(r));
-      float.addEventListener('keydown',e=>{if(e.key==='Escape') dismiss();});
-      document.body.append(float);
+    if (active !== record) return;
+    if (row || !record.showFloat) {
+      floating?.remove();
+      floating = void 0;
+      return;
     }
-    summary(float,lines,r,!!v.offer);
-    float.classList.toggle('pl-interactive',!!v.offer);
-    const a = r.badge.getBoundingClientRect(), b = float.getBoundingClientRect();
-    float.style.left=Math.max(6,Math.min(innerWidth-b.width-6,a.left+(a.width-b.width)/2))+'px';
-    float.style.top=(a.top>b.height+12?a.top-b.height-7:a.bottom+7)+'px';
+    showFloating(record, display);
   }
-  function repaint() { records.forEach(paint); }
+  function repaint() {
+    records.forEach(paint);
+  }
   function dismiss() {
-    clearTimeout(hoverTimer);clearTimeout(lookupTimer);clearTimeout(leaveTimer);
-    if (active) active.showFloat=false;
-    active=null;
-    float?.remove(); float=null;
-  }
-  function enter(r) {
+    clearTimeout(hoverTimer);
+    clearTimeout(lookupTimer);
     clearTimeout(leaveTimer);
-    if (active===r) return;
-    if(probe) endProbe(false,probe.r===r);
-    r.badge.closest('button')?.removeAttribute('data-pl-reading');
-    dismiss();
-    active=r;
-    paint(r);
-    if (mode==='hover') lookupTimer=setTimeout(()=>{
-      if (active===r && document.hasFocus() && mode==='hover' && !value(r).entry) lookup(r,'hover');
-    },850);
-    hoverTimer=setTimeout(()=>{if (active===r) {r.showFloat=true;paint(r);}},350);
+    if (active) active.showFloat = false;
+    active = void 0;
+    floating?.remove();
+    floating = void 0;
   }
-  function leave(r) {
-    if(active!==r) return;
-    clearTimeout(lookupTimer);clearTimeout(hoverTimer);clearTimeout(leaveTimer);
-    const close=()=>{if(active===r) {dismiss();schedule(true);}};
-    if((float || r.tip) && value(r).offer) leaveTimer=setTimeout(close,250);
+  function enter(record) {
+    clearTimeout(leaveTimer);
+    if (active === record) return;
+    if (probe) endProbe(false, probe.record === record);
+    record.badge.closest("button")?.removeAttribute("data-pl-reading");
+    dismiss();
+    active = record;
+    paint(record);
+    if (mode === "hover") {
+      lookupTimer = setTimeout(() => {
+        if (active === record && document.hasFocus() && mode === "hover" && !cached(record)) {
+          void lookup(record, "hover");
+        }
+      }, 850);
+    }
+    hoverTimer = setTimeout(() => {
+      if (active === record) {
+        record.showFloat = true;
+        paint(record);
+      }
+    }, 350);
+  }
+  function leave(record) {
+    if (active !== record) return;
+    clearTimeout(lookupTimer);
+    clearTimeout(hoverTimer);
+    clearTimeout(leaveTimer);
+    const close = () => {
+      if (active === record) {
+        dismiss();
+        schedule(true);
+      }
+    };
+    if ((floating || record.tip) && priced(record)) leaveTimer = setTimeout(close, 250);
     else close();
   }
-  function decorate(badge,info) {
-    const chip=el('span',null,'pl-rate');
-    const r={...info,badge,chip};
-    const host=badge.closest('button') || badge;
-    const controller=new AbortController();
-    const options={signal:controller.signal};
-    r.controller=controller;
-    records.set(badge,r);
-    badge.classList.add('pl-fare');
+  function decorate(badge, info) {
+    const chip = document.createElement("span");
+    chip.className = "pl-rate";
+    const host = badge.closest("button") ?? badge;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const record = { ...info, badge, chip, controller, details: null };
+    records.set(badge, record);
+    badge.classList.add("pl-fare");
     badge.append(chip);
     viewport?.observe(badge);
-    host.addEventListener('pointerenter',e=>{if(e.isTrusted) enter(r);},options);
-    host.addEventListener('pointerleave',()=>leave(r),options);
-    host.addEventListener('focus',e=>{if(e.isTrusted && document.hasFocus() && host.matches(':focus-visible') && Date.now()-lastKeyboard<1500) enter(r);},options);
-    host.addEventListener('blur',()=>leave(r),options);
-    host.addEventListener('keydown',event=>{
-      if (!event.isTrusted) return;
-      if (event.key==='Escape') dismiss();
-      if (event.shiftKey && event.key==='Enter') {
-        event.preventDefault(); event.stopPropagation();
-        if(!event.repeat) activatePrice(r);
-      }
-    },{...options,capture:true});
-    priceTarget(chip,r);
+    host.addEventListener(
+      "pointerenter",
+      (event) => {
+        if (event.isTrusted) enter(record);
+      },
+      options
+    );
+    host.addEventListener("pointerleave", () => leave(record), options);
+    host.addEventListener(
+      "focus",
+      (event) => {
+        if (event.isTrusted && document.hasFocus() && host.matches(":focus-visible") && Date.now() - lastKeyboard < 1500) {
+          enter(record);
+        }
+      },
+      options
+    );
+    host.addEventListener("blur", () => leave(record), options);
+    host.addEventListener(
+      "keydown",
+      (event) => {
+        if (!event.isTrusted) return;
+        if (event.key === "Escape") dismiss();
+        if (event.shiftKey && event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) void activatePrice(record);
+        }
+      },
+      { ...options, capture: true }
+    );
+    priceTarget(chip, record);
   }
-  function remove(r) {
-    if(probe?.r===r) endProbe();
-    if(active===r) dismiss();
-    viewport?.unobserve(r.badge);
-    r.controller.abort();
-    r.chip.remove();r.tip?.remove();
-    r.badge.classList.remove('pl-fare');
-    records.delete(r.badge);
+  function remove(record) {
+    if (probe?.record === record) endProbe();
+    if (active === record) dismiss();
+    viewport?.unobserve(record.badge);
+    record.controller.abort();
+    record.chip.remove();
+    record.tip?.remove();
+    record.badge.classList.remove("pl-fare");
+    records.delete(record.badge);
   }
   function scan() {
-    for (const r of records.values()) {
-      if (!r.badge.isConnected || !r.chip.isConnected || queryFor(r.badge)?.id!==r.id) remove(r);
+    for (const record of records.values()) {
+      if (!current(record)) remove(record);
     }
     for (const badge of document.querySelectorAll(badgeSelector)) {
       if (records.has(badge)) continue;
-      const info=queryFor(badge);
-      if (info) decorate(badge,info);
+      const info = queryFor(badge);
+      if (info) decorate(badge, info);
     }
     repaint();
     schedule();
   }
-  const watch = new MutationObserver(list=>{
-    if (list.every(m=>m.target.parentElement?.closest('.pl-summary,.pl-rate') ||
-        m.target.closest?.('.pl-summary,.pl-rate') ||
-        (m.type==='childList' && [...m.addedNodes,...m.removedNodes].every(n=>n.matches?.('.pl-summary,.pl-rate'))))) return;
+  function element(node) {
+    return node.nodeType === 1;
+  }
+  var owned = ".pl-summary,.pl-rate";
+  function ownMutation(change) {
+    const { target } = change;
+    if ((element(target) ? target : target.parentElement)?.closest(owned)) return true;
+    return change.type === "childList" && [...change.addedNodes, ...change.removedNodes].every(
+      (node) => element(node) && node.matches(owned)
+    );
+  }
+  var watch = new MutationObserver((changes) => {
+    if (changes.every(ownMutation)) return;
     if (active) paint(active);
-    if (!scanTimer) scanTimer=setTimeout(()=>{scanTimer=null;scan();},100);
+    if (!scanTimer) {
+      scanTimer = setTimeout(() => {
+        scanTimer = void 0;
+        scan();
+      }, 100);
+    }
   });
-  let lastKeyboard=0;
-  document.addEventListener('keydown',e=>{if (e.isTrusted && e.key==='Tab') lastKeyboard=Date.now();},true);
-  document.addEventListener('visibilitychange',()=>{if (document.hidden) {endProbe();dismiss();}else scan();});
-  window.addEventListener('blur',()=>endProbe());
-  window.addEventListener('scroll',()=>{endProbe();if(float) dismiss();schedule(true);},{capture:true,passive:true});
-  window.addEventListener('resize',()=>schedule(true));
-  window.addEventListener('focus',()=>schedule(true));
-  chrome.storage.onChanged.addListener((changes,area)=>{
-    if (area!=='local') return;
-    if(changes.mode) {mode=changes.mode.newValue||'click';endProbe();dismiss();}
-    if(changes.cleared){
-      endProbe();epoch++;answers.clear();pending.clear();attempted.clear();dismiss();
-      records.forEach(r=>{r.award=null;r.feeChecked=false;});
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.isTrusted && event.key === "Tab") lastKeyboard = Date.now();
+    },
+    true
+  );
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      endProbe();
+      dismiss();
+    } else scan();
+  });
+  window.addEventListener("blur", () => endProbe());
+  window.addEventListener(
+    "scroll",
+    () => {
+      endProbe();
+      if (floating) dismiss();
+      schedule(true);
+    },
+    { capture: true, passive: true }
+  );
+  window.addEventListener("resize", () => schedule(true));
+  window.addEventListener("focus", () => schedule(true));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.mode) {
+      const value = changes.mode.newValue;
+      mode = isMode(value) ? value : "click";
+      endProbe();
+      dismiss();
+    }
+    if (changes.cleared) {
+      endProbe();
+      epoch++;
+      answers.clear();
+      pending.clear();
+      attempted.clear();
+      dismiss();
+      records.forEach((record) => {
+        record.details = null;
+        record.feeChecked = false;
+      });
     }
     repaint();
     schedule(true);
   });
-  chrome.storage.local.get('mode').then(settings=>{
-    mode=settings.mode || 'click';
-    watch.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-col-id','aria-describedby','data-state']});
+  void chrome.storage.local.get("mode").then((settings) => {
+    mode = isMode(settings.mode) ? settings.mode : "click";
+    watch.observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["data-col-id", "aria-describedby", "data-state"]
+    });
     schedule(true);
     scan();
-    setInterval(()=>{
-      if(document.hidden) return;
+    setInterval(() => {
+      if (document.hidden) return;
       repaint();
-      if(pausedUntil && pausedUntil<=Date.now()) {
-        pausedUntil=0;
+      if (pausedUntil && pausedUntil <= Date.now()) {
+        pausedUntil = 0;
         schedule();
       }
-    },30000);
+    }, 3e4);
   });
 })();

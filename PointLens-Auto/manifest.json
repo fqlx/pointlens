@@ -2,20 +2,34 @@
   "manifest_version": 3,
   "name": "PointLens Auto for Seats.aero",
   "description": "See cents per point after known USD award fees on Seats.aero. Click a price to open Google Flights.",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "minimum_chrome_version": "109",
-  "permissions": ["storage","alarms"],
-  "background": {"service_worker": "worker.js"},
-  "action": {"default_title": "PointLens Auto", "default_popup": "popup.html"},
-  "icons": {"16": "icon16.png", "48": "icon48.png", "128": "icon128.png"},
+  "permissions": ["storage", "alarms"],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "PointLens Auto",
+    "default_popup": "popup.html"
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
   "content_scripts": [
     {
-      "matches": ["https://seats.aero/*","https://www.seats.aero/*"],
-      "js": ["core.js","content.js"], "css": ["content.css"]
+      "matches": ["https://seats.aero/*", "https://www.seats.aero/*"],
+      "js": ["content.js"],
+      "css": ["content.css"]
     },
     {
-      "matches": ["https://www.google.com/travel/flights","https://www.google.com/travel/flights?*","https://www.google.com/travel/flights/*"],
-      "js": ["core.js","fares.js","flights.js"]
+      "matches": [
+        "https://www.google.com/travel/flights",
+        "https://www.google.com/travel/flights?*",
+        "https://www.google.com/travel/flights/*"
+      ],
+      "js": ["flights.js"]
     }
   ]
 }

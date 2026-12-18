@@ -1,17 +1,62 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>PointLens Auto</title><link rel="stylesheet" href="popup.css">
-<script defer src="popup.js"></script></head>
-<body><main>
-<header><img src="icon48.png" width="36" height="36" alt=""><div><h1>PointLens Auto</h1><p>Seats.aero · Google Flights</p></div><span>USD</span></header>
-<p class="hint">Click the ¢/pt value or the cash price to open Google Flights. Known USD fees are deducted automatically. A * marks unconfirmed fees.</p>
-<h2>Start a comparison</h2>
-<form>
-<label><input type="radio" name="mode" value="visible"><span><strong>Visible awards</strong><small>Compare fares and fees as you scroll.</small></span></label>
-<label><input type="radio" name="mode" value="click" checked><span><strong>Click Check $</strong><small>One automatic lookup per click.</small></span></label>
-<label><input type="radio" name="mode" value="hover"><span><strong>Hover over an award</strong><small>Pause for a moment to check that route.</small></span></label>
-<label><input type="radio" name="mode" value="off"><strong>Pause new searches</strong></label>
-</form>
-<p>Checks run one at a time in a temporary Google Flights tab. The airline offer may be for a different flight. Opening the tab stops the check.</p>
-<p class="note">Experimental. Google restricts automated access and may block lookups. <a href="https://policies.google.com/terms?hl=en-US" target="_blank" rel="noreferrer">Google terms</a></p>
-<footer><button id="clear" type="button">Clear prices</button><span role="status" id="status"></span></footer>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>PointLens Auto</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script defer src="popup.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="icon48.png" width="36" height="36" alt="" />
+        <div>
+          <h1>PointLens Auto</h1>
+          <p>Seats.aero · Google Flights</p>
+        </div>
+        <span>USD</span>
+      </header>
+      <p class="hint">
+        Click the ¢/pt value or the cash price to open Google Flights. Known USD fees are deducted
+        automatically. A * marks unconfirmed fees.
+      </p>
+      <h2>Start a comparison</h2>
+      <form>
+        <label
+          ><input type="radio" name="mode" value="visible" /><span
+            ><strong>Visible awards</strong
+            ><small>Compare fares and fees as you scroll.</small></span
+          ></label
+        >
+        <label
+          ><input type="radio" name="mode" value="click" checked /><span
+            ><strong>Click Check $</strong><small>One automatic lookup per click.</small></span
+          ></label
+        >
+        <label
+          ><input type="radio" name="mode" value="hover" /><span
+            ><strong>Hover over an award</strong
+            ><small>Pause for a moment to check that route.</small></span
+          ></label
+        >
+        <label
+          ><input type="radio" name="mode" value="off" /><strong>Pause new searches</strong></label
+        >
+      </form>
+      <p>
+        Checks run one at a time in a temporary Google Flights tab. The airline offer may be for a
+        different flight. Opening the tab stops the check.
+      </p>
+      <p class="note">
+        Experimental. Google restricts automated access and may block lookups.
+        <a href="https://policies.google.com/terms?hl=en-US" target="_blank" rel="noreferrer"
+          >Google terms</a
+        >
+      </p>
+      <footer>
+        <button id="clear" type="button">Clear prices</button
+        ><span role="status" id="status"></span>
+      </footer>
+    </main>
+  </body>
+</html>
