@@ -1,29 +1,37 @@
 # PointLens Auto for Seats.aero
 
-See what each point saves you in cash, right next to the award price. PointLens compares a one-way award with an airline offer on Google Flights and deducts confirmed USD award fees. Hover for the breakdown or click the price to open Google Flights.
+PointLens shows the value of each point next to award prices on Seats.aero. It compares Google Flights fares and deducts known USD award fees.
 
-**[Download PointLens Auto for Chrome](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip)** · [Install](#install-in-chrome) · [How it works](#how-it-works) · [Privacy](#privacy-and-limits)
+## Install in Chrome
+
+1. **[Download PointLens (ZIP)](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip)** and unzip it.
+2. On your computer, paste `chrome://extensions` into Chrome’s address bar and press Enter.
+3. Turn on **Developer mode** in the top right, then click **Load unpacked** in the top left.
+4. Open **pointlens-main** and select the **PointLens-Auto** folder inside it.
+5. Open [Seats.aero](https://seats.aero/search) and search for a flight, or refresh your existing results.
+
+Stay on the results tab. You’ll see **…** next to the points while prices load, then a value like **7.85¢/pt**. Hover for the cash fare or click the value to open Google Flights.
+
+**Keep the PointLens-Auto folder in place.** Chrome loads the extension from that folder. You can delete the ZIP.
+
+<details>
+<summary>Having trouble installing or updating?</summary>
+
+- **Chrome says the manifest is missing.** Select the inner **PointLens-Auto** folder that contains `manifest.json`.
+- **Prices appear twice.** Disable older copies of PointLens at `chrome://extensions`.
+- **Updating an existing copy?** Download and unzip the latest version, replace the files in your installed **PointLens-Auto** folder, click the reload icon on the PointLens card at `chrome://extensions`, then refresh Seats.aero.
+
+</details>
+
+## What it looks like
 
 ![Seats.aero results from New York to Tokyo with a tooltip showing a $1,028 American fare and 2.92 cents per point after $5.60 in fees](docs/pointlens.jpg)
 
 In this example, **35,000 points + $5.60** saves **$1,022.40** compared with a $1,028 ticket. That works out to **2.92¢/pt**. The fee is already deducted. An asterisk, as in **2.84¢/pt\***, means the fee is unknown and the value is before fees.
 
-## Install in Chrome
-
-Anyone can download, install and run PointLens. It uses desktop Chrome, English-language results and USD. You don't need an API key, a build step or a paid fare service.
-
-1. [Download the ZIP](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip) and extract it. Inside **pointlens-main**, find **PointLens-Auto**. Keep that inner folder somewhere permanent.
-2. Paste `chrome://extensions` into Chrome’s address bar. Turn on **Developer mode**. Disable older copies of PointLens to avoid duplicate badges.
-3. Click **Load unpacked** and select the **PointLens-Auto** folder that contains `manifest.json`.
-4. Open or refresh your [Seats.aero](https://seats.aero/) Quick Compare or Explore table. Prices appear automatically. Keep the tab in focus while they load.
-
-To upgrade from a version before 1.7, copy the new release into your installed folder, then open **PointLens Auto** from the Chrome toolbar. The header shows the version Chrome is running. If you see **Apply local update**, click it and refresh your Seats.aero results after the popup closes. If the old popup still appears, use the reload icon on the PointLens card at `chrome://extensions` and refresh Seats.aero.
-
-From 1.7 onward, PointLens can reload a completed build in that same folder automatically. Keep a Seats.aero results table in focus. If copying a build by hand, copy `build.json` last. PointLens only checks local files and never downloads code from GitHub.
-
 ## Using the table
 
-An ellipsis (**…**) means the fare is queued or loading. The value replaces the dots when the comparison finishes, for example **7.85¢/pt**.
+PointLens works in desktop Chrome with English-language results and USD. No API key or paid fare service is required. Leave the temporary Google Flights tabs in the background while PointLens checks fares.
 
 PointLens starts with the cabin you sorted by, from the top of the screen down. With no sort selected, it checks earlier dates first, then lower points prices. Scroll or change the sort and the next check follows the new view. Click the dots to move an award up next. Matching awards share one cash lookup, so several values can appear together. Each program’s fees are still calculated separately.
 
@@ -72,6 +80,8 @@ npm run check
 ```
 
 ### Local hot reload
+
+PointLens only checks local files and never downloads code from GitHub. If copying a build by hand, copy `build.json` last.
 
 Run `npm run dev` while editing `src/` or the extension's HTML, CSS, icons and manifest. The watcher rebuilds the unpacked extension in `PointLens-Auto/`. A one-time `npm run build` also triggers a reload if the output changed. Stop the watcher with Ctrl+C.
 
