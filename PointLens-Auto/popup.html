@@ -2,6 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
     <title>PointLens Auto</title>
     <link rel="stylesheet" href="popup.css" />
     <script defer src="popup.js"></script>
@@ -9,53 +10,74 @@
   <body>
     <main>
       <header>
-        <img src="icon48.png" width="36" height="36" alt="" />
-        <div>
-          <h1>PointLens Auto</h1>
-          <p>Seats.aero · Google Flights</p>
-        </div>
-        <span>USD</span>
+        <img src="icon128.png" width="36" height="36" alt="" />
+        <h1>PointLens Auto</h1>
+        <small id="version"></small>
       </header>
+      <section id="update" hidden aria-label="Local update">
+        <strong id="available"></strong>
+        <p id="instructions" role="status">After updating, refresh your Seats.aero results.</p>
+        <button id="apply" type="button">Apply local update</button>
+      </section>
       <p class="hint">
-        Click the ¢/pt value or the cash price to open Google Flights. Known USD fees are deducted
-        automatically. A * marks unconfirmed fees.
+        Point values appear automatically as you scroll. Just keep Seats.aero active.
       </p>
-      <h2>Start a comparison</h2>
-      <form>
-        <label
-          ><input type="radio" name="mode" value="visible" /><span
-            ><strong>Visible awards</strong
-            ><small>Compare fares and fees as you scroll.</small></span
-          ></label
-        >
-        <label
-          ><input type="radio" name="mode" value="click" checked /><span
-            ><strong>Click Check $</strong><small>One automatic lookup per click.</small></span
-          ></label
-        >
-        <label
-          ><input type="radio" name="mode" value="hover" /><span
-            ><strong>Hover over an award</strong
-            ><small>Pause for a moment to check that route.</small></span
-          ></label
-        >
-        <label
-          ><input type="radio" name="mode" value="off" /><strong>Pause new searches</strong></label
-        >
-      </form>
-      <p>
-        Checks run one at a time in a temporary Google Flights tab. The airline offer may be for a
-        different flight. Opening the tab stops the check.
-      </p>
-      <p class="note">
-        Experimental. Google restricts automated access and may block lookups.
-        <a href="https://policies.google.com/terms?hl=en-US" target="_blank" rel="noreferrer"
-          >Google terms</a
-        >
-      </p>
+      <ul aria-label="Using PointLens">
+        <li>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="10" cy="10" r="6.8" />
+            <path d="m15 15 6 6M7.4 10h5.2M10 7.4v5.2" />
+          </svg>
+          <div>
+            <h2>Hover over a value</h2>
+            <p>See the cash fare and award fees.</p>
+          </div>
+        </li>
+        <li>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M14 4h6v6M20 4 10 14M10 5H6a2.5 2.5 0 0 0-2.5 2.5v10A2.5 2.5 0 0 0 6 20h10a2.5 2.5 0 0 0 2.5-2.5V14"
+            />
+          </svg>
+          <div>
+            <h2>Click a price to open Google Flights</h2>
+            <p>The cash fare may be for a different flight.</p>
+          </div>
+        </li>
+        <li>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 4v16M5.1 8l13.8 8M5.1 16l13.8-8" />
+          </svg>
+          <div>
+            <h2>An asterisk means “before fees”</h2>
+            <p>We subtract award fees when we can confirm them in USD.</p>
+          </div>
+        </li>
+      </ul>
+      <details>
+        <summary>About fare checks</summary>
+        <p>
+          PointLens checks one fare at a time in a temporary Google Flights tab. Opening that tab
+          stops the check.
+        </p>
+        <p>
+          Google may block automated searches.
+          <a
+            href="https://policies.google.com/terms?hl=en-US"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Google’s terms</a
+          >
+        </p>
+      </details>
       <footer>
-        <button id="clear" type="button">Clear prices</button
-        ><span role="status" id="status"></span>
+        <button id="clear" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 10a8.2 8.2 0 1 1 1.5 7M4 4v6h6" />
+          </svg>
+          Clear prices
+        </button>
+        <span role="status" id="status"></span>
       </footer>
     </main>
   </body>

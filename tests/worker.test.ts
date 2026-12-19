@@ -7,7 +7,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { createContext, runInContext } from 'node:vm';
 import type { Context } from 'node:vm';
 import { parseHTML } from 'linkedom';
-import type { Mode, Query, Offer } from '../src/types.ts';
+import type { Query, Offer } from '../src/types.ts';
 
 const extension = join(import.meta.dirname, '../PointLens-Auto');
 const read = (name: string) => readFileSync(join(extension, name), 'utf8');
@@ -42,7 +42,6 @@ interface TabRequest {
 interface MockState {
   created: TabRequest[];
   removed: number[];
-  mode: Mode;
   activeId: number;
   session: Record<string, unknown>;
   onGet?: (id: number) => void;
@@ -83,8 +82,9 @@ function event<Args extends unknown[], Result = void | Promise<void>>() {
 }
 function setup() {
   const session: Record<string, unknown> = {};
-  const s: MockState = { created: [], removed: [], session, mode: 'click', activeId: 12 };
-  const onChanged = event<[{ mode: { newValue: Mode } }, 'local']>();
+  const local: Record<string, unknown> = {};
+  const build = { reads: 0, reloads: 0, id: '', update_url: '' };
+  const s: MockState = { created: [], removed: [], session, activeId: 12 };
   const onMessage = event<[unknown, Sender, (value: unknown) => void], boolean>();
   const onActivated = event<[{ tabId: number }]>();
   const onRemoved = event<[number]>();
@@ -93,9 +93,14 @@ function setup() {
     storage: {
       local: {
         async get() {
-          return { mode: s.mode };
+          return { ...local };
         },
-        async set() {},
+        async remove(keys: string | string[]) {
+          for (const key of [keys].flat()) delete local[key];
+        },
+        async set(values: Record<string, unknown>) {
+          Object.assign(local, values);
+        },
       },
       session: {
         async set(values: Record<string, unknown>) {
@@ -108,9 +113,16 @@ function setup() {
           for (const k of [keys].flat()) delete session[k];
         },
       },
-      onChanged,
     },
-    runtime: { id: 'ext', getURL: (file: string) => 'chrome-extension://ext/' + file, onMessage },
+    runtime: {
+      id: 'ext',
+      getURL: (file: string) => 'chrome-extension://ext/' + file,
+      getManifest: () => ({ update_url: build.update_url }),
+      reload() {
+        build.reloads++;
+      },
+      onMessage,
+    },
     tabs: {
       async get(id: number) {
         s.onGet?.(id);
@@ -130,7 +142,24 @@ function setup() {
     alarms: { create() {}, clear: async () => {}, onAlarm },
   };
   run(
-    createContext({ URL, chrome, crypto: webcrypto, setTimeout() {}, clearTimeout() {} }),
+    createContext({
+      URL,
+      chrome,
+      crypto: webcrypto,
+      AbortSignal,
+      async fetch(url: string, options: RequestInit) {
+        assert.equal(url, 'chrome-extension://ext/build.json');
+        assert.equal(options.cache, 'no-store');
+        assert.equal(options.redirect, 'error');
+        build.reads++;
+        if (!build.id) throw new Error('No build marker');
+        return { ok: true, json: async () => ({ id: build.id }) };
+      },
+      setTimeout(callback: () => void, ms: number) {
+        if (ms === 200) callback();
+      },
+      clearTimeout() {},
+    }),
     'worker.js',
   );
   function call(data: unknown, from: Sender = google) {
@@ -152,11 +181,12 @@ function setup() {
     return tab;
   }
   return Object.assign(s, {
+    build,
+    local,
     call,
     start,
     job,
     tab: created,
-    change: onChanged.emit,
     active: onActivated.emit,
     close: onRemoved.emit,
     alarm: onAlarm.emit,
@@ -228,7 +258,7 @@ test('closing Seats or clearing fares stops the lookup without reporting takeove
     if (clear)
       await s.call({ type: 'clear' }, { id: 'ext', url: 'chrome-extension://ext/popup.html' });
     else await s.close(12);
-    assert.equal((await lookup).error, 'off');
+    assert.equal((await lookup).error, 'cleared');
     assert.deepEqual(s.removed, [45]);
     assert.equal(await s.call({ type: 'identify' }), null);
   }
@@ -258,15 +288,14 @@ test('the selected flight survives navigation with a strict business-only first 
 });
 test('reject unauthorized triggers and pause on a challenge', async () => {
   const s = setup();
-  assert.equal((await s.start('hover')).error, 'off');
+  assert.equal((await s.start('hover')).error, 'invalid');
   assert.equal(
     await s.call({ type: 'lookup', q, trigger: 'click' }, { ...seats, id: 'other' }),
     false,
   );
   assert.equal((await s.start('auto')).error, 'invalid');
   assert.equal(s.created.length, 0);
-  s.mode = 'hover';
-  const lookup = s.start('hover'),
+  const lookup = s.start('visible'),
     job = await s.job();
   await s.call({ type: 'result', token: job.token, error: 'blocked' });
   assert.equal((await lookup).error, 'blocked');
@@ -287,7 +316,7 @@ test('timeout and a closed tab both finish the pending request', async () => {
     assert.deepEqual(s.removed, close ? [] : [45]);
   }
 });
-test('no host-wide permissions or separate network clients', () => {
+test('no host-wide permissions or external requests, only the local build marker', () => {
   const m: Manifest = JSON.parse(read('manifest.json'));
   assert.deepEqual(m.permissions.sort(), ['alarms', 'storage']);
   assert.equal(m.host_permissions, undefined);
@@ -306,8 +335,16 @@ test('no host-wide permissions or separate network clients', () => {
     m.background.service_worker,
     'popup.js',
   ]);
-  for (const file of scripts)
-    assert.doesNotMatch(read(file), /fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon/i);
+  for (const file of scripts) {
+    const js = read(file);
+    const allowed = 'fetch(chrome.runtime.getURL("build.json"),';
+    const canReadMarker = file === m.background.service_worker || file === 'popup.js';
+    if (canReadMarker) assert.ok(js.includes(allowed));
+    assert.doesNotMatch(
+      canReadMarker ? js.replace(allowed, '') : js,
+      /fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon/i,
+    );
+  }
   for (const file of [
     m.background.service_worker,
     m.action.default_popup,
@@ -315,29 +352,25 @@ test('no host-wide permissions or separate network clients', () => {
   ])
     assert.ok(statSync(join(extension, file)).size);
 });
-test('visible lookups require visible mode and stop on mode change', async () => {
-  const s = setup();
-  assert.equal((await s.start('visible')).error, 'off');
-  s.mode = 'hover';
-  assert.equal((await s.start('visible')).error, 'off');
-  s.mode = 'visible';
-  assert.equal((await s.start('hover')).error, 'off');
-  const lookup = s.start('visible'),
-    job = await s.job();
-  assert.equal(job.trigger, 'visible');
-  assert.equal(s.created.length, 1);
-  const busy = await s.start('visible');
-  assert.equal(busy.error, 'busy');
-  assert.ok(numeric(busy.waitMs) > 0);
-  s.mode = 'click';
-  s.change({ mode: { newValue: 'click' } }, 'local');
-  assert.equal((await lookup).error, 'off');
-  assert.deepEqual(s.removed, [45]);
-  assert.equal(await s.call({ type: 'identify' }), null);
+test('visible lookups start automatically on fresh installs and ignore legacy settings', async () => {
+  for (const mode of [undefined, 'off', 'click', 'hover', 'visible']) {
+    const s = setup();
+    if (mode) s.local.mode = mode;
+    const lookup = s.start('visible'),
+      job = await s.job();
+    assert.equal(job.trigger, 'visible');
+    const busy = await s.start('visible');
+    assert.equal(busy.error, 'busy');
+    assert.ok(numeric(busy.waitMs) > 0);
+    assert.equal(s.created.length, 1);
+    await s.call({ type: 'select', token: job.token, choice: { ...offer, carrier: offer.seller } });
+    await s.call({ type: 'result', token: job.token, offer });
+    assert.equal(record((await lookup).offer).cash, offer.cash);
+    assert.deepEqual(s.removed, [45]);
+  }
 });
 test('switching away before tab creation defers only automatic visible searches', async () => {
   const s = setup();
-  s.mode = 'visible';
   const pending = s.start('visible');
   s.activeId = 99;
   const deferred = await pending;
@@ -358,7 +391,6 @@ test('switching away before tab creation defers only automatic visible searches'
 });
 test('visible checks respect the gap between background tabs and verification pause', async () => {
   const s = setup();
-  s.mode = 'visible';
   s.session.lastOpen = Date.now();
   const waiting = await s.start('visible');
   assert.equal(waiting.error, 'busy');
@@ -374,7 +406,6 @@ test('visible checks respect the gap between background tabs and verification pa
 });
 test('visible queue pauses on a lookup redirected outside site access', async () => {
   const s = setup();
-  s.mode = 'visible';
   const lookup = s.start('visible');
   await s.job();
   record(s.session.job).until = 1;
@@ -386,7 +417,6 @@ test('visible queue pauses on a lookup redirected outside site access', async ()
 });
 test('a timeout reported by the Flights page does not pause the other cabins', async () => {
   const s = setup();
-  s.mode = 'visible';
   const lookup = s.start('visible'),
     job = await s.job();
   await s.call({ type: 'result', token: job.token, error: 'timeout' });
@@ -511,7 +541,6 @@ test(
   { timeout: 11000 },
   async () => {
     const s = setup();
-    s.mode = 'visible';
     const { window, document } = parseHTML(
       '<html><body><table><tr>' +
         '<td data-col-id="date">Jan 7, 2027</td><td data-col-id="source">Atmos</td>' +
@@ -550,7 +579,6 @@ test(
       document.querySelector('[data-reka-popper-content-wrapper]')?.remove();
     });
     const storage = {
-      local: { get: async () => ({ mode: 'visible' }) },
       onChanged: { addListener() {} },
     };
     const ui = createContext({
@@ -569,7 +597,7 @@ test(
       setInterval() {},
     });
     const label =
-      'From 379 US dollars. Nonstop flight with American. Operated by Republic Airways as American Eagle. Leaves LaGuardia Airport at 12:29 PM on Thursday, January 7 and arrives at Columbia Metropolitan Airport at 2:47 PM on Thursday, January 7. Total duration 2 hr 18 min. Select flight';
+      'From 379 US dollars. Nonstop flight with American. Operated by Republic Airways as American Eagle. Leaves LaGuardia Airport at 12:29 PM on Thursday, January 7 and arrives at Columbia Metropolitan Airport at 2:47 PM on Thursday, January 7. Total duration 2 hr 18 min. 1 carry-on bag included. 0 checked bags included. Select flight';
     const listing =
       '<div role="combobox"><span aria-label="Change ticket type."></span>One way</div>' +
       '<div role="combobox"><span aria-label="Change seating class."></span>Economy (include Basic)</div>' +
@@ -592,8 +620,13 @@ test(
     candidate.onclick = () => {
       location.href = pageBase + 'booking?tfs=regional';
       flights.body.innerHTML =
-        '<p>One wayEconomy (include Basic) 1 passenger Selected flights Track prices Thu, Jan 7 12:29 PM – 2:47 PM AmericanOperated by Republic Airways as American Eagle 2 hr 18 min LGA–CAE Nonstop Booking options</p>' +
-        '<div>Book with AmericanAirline<button aria-label="Continue to book with American, Main Cabin for 379 US dollars">Continue</button></div>';
+        '<p>One wayEconomy (include Basic) 1 passenger $379 Lowest total price Selected flights Track prices Thu, Jan 7 12:29 PM – 2:47 PM AmericanOperated by Republic Airways as American Eagle 2 hr 18 min LGA–CAE Nonstop</p>' +
+        '<section>Book with points Award fares for other cabins on your selected flights AA 4506 Direct 4.5k Not Available Direct 9k Not Available</section>' +
+        '<h2>Booking options</h2><div>Book with American<span>Airline</span>' +
+        '<button aria-label="Continue to book with American, Main Cabin for 379 US dollars">Continue</button>' +
+        '<button aria-label="Continue to book with American, Main Plus for 424 US dollars">Continue</button>' +
+        '<button aria-label="Continue to book with American, Main Select for 478 US dollars">Continue</button>' +
+        '<button aria-label="Continue to book with American, First for 460 US dollars">Continue</button></div>';
       show();
     };
     const bg = createContext({
@@ -610,12 +643,11 @@ test(
       if (!s.created.at(-1)?.active) run(bg, 'flights.js');
     };
     run(ui, 'content.js');
-    await pause(0); // Let the initial storage read install the badges.
     const chip = badge.querySelector<HTMLElement>('.pl-rate');
     assert.ok(chip);
     const end = Date.now() + 8500;
     while (chip.dataset.status !== 'priced' && Date.now() < end) await pause(50);
-    assert.equal(chip.textContent, '7.85¢');
+    assert.equal(chip.textContent, '7.85¢/pt');
     assert.match(
       chip.getAttribute('aria-label') ?? '',
       /\$379 USD · American.*after \$25\.60 in award fees/,
@@ -634,3 +666,68 @@ test(
     assert.ok(s.tab(1)?.url.startsWith(pageBase + 'booking?tfs=regional&'));
   },
 );
+
+const packagedBuild: { id: string } = JSON.parse(read('build.json'));
+const check = { type: 'checkBuild', id: packagedBuild.id };
+const nextId = 'a'.repeat(64);
+
+test('only a focused Seats page can check a completed local build', async () => {
+  const s = setup();
+  for (const other of [google, seats, { ...owner, id: 'another' }, { ...owner, frameId: 2 }]) {
+    assert.ok(!(await s.call(check, other)));
+  }
+  await s.call({ type: 'checkBuild', id: 'broken' }, owner);
+  s.build.update_url = 'https://example.org';
+  await s.call(check, owner);
+  assert.equal(s.build.reads, 0);
+  s.build.update_url = '';
+  for (const id of ['', '<html>', 'a'.repeat(63), packagedBuild.id]) {
+    s.build.id = id;
+    assert.equal(record(await s.call(check, owner)).reloading, false);
+  }
+  assert.equal(s.build.reads, 4);
+  assert.equal(s.build.reloads, 0);
+  assert.equal(s.created.length, 0);
+});
+
+test('reload once after the comparison ends and block new tabs during restart', async () => {
+  const s = setup();
+  s.build.id = nextId;
+  const lookup = s.start();
+  const job = await s.job();
+  assert.equal(record(await s.call(check, owner)).reloading, false);
+  assert.equal(s.build.reloads, 0);
+  await s.call({ type: 'result', token: job.token, error: 'timeout' });
+  assert.equal((await lookup).error, 'timeout');
+  const results = await Promise.all([s.call(check, owner), s.call(check, owner)]);
+  assert.ok(results.every((result) => record(result).reloading === true));
+  assert.equal(s.build.reloads, 1);
+  assert.equal(s.local.pointLensReload, packagedBuild.id + ':' + nextId);
+  assert.equal((await s.start()).error, 'busy');
+  assert.equal(s.created.length, 1);
+  const restarted = setup();
+  Object.assign(restarted.local, s.local);
+  restarted.build.id = nextId;
+  assert.equal(record(await restarted.call(check, owner)).reloading, false);
+  assert.equal(restarted.build.reloads, 0);
+});
+
+test('a fresh worker detects an old page and respects the verification pause', async () => {
+  const s = setup();
+  s.build.id = packagedBuild.id;
+  const oldPage = { ...check, id: nextId };
+  s.session.pause = Date.now() + 10000;
+  assert.equal(record(await s.call(oldPage, owner)).reloading, false);
+  s.session.pause = 1;
+  assert.equal(record(await s.call(oldPage, owner)).reloading, true);
+  assert.equal(s.build.reloads, 1);
+});
+
+test('a confirmed update clears the previous transition lock exactly once', async () => {
+  const s = setup();
+  s.build.id = packagedBuild.id;
+  s.local.pointLensReload = nextId + ':' + packagedBuild.id;
+  assert.equal(record(await s.call(check, owner)).reloading, false);
+  assert.equal(s.local.pointLensReload, undefined);
+  assert.equal(s.build.reloads, 0);
+});

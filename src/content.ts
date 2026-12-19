@@ -1,4 +1,4 @@
-import { isMode, type LookupResult, type Mode, type Trigger } from './types.ts';
+import type { LookupResult, Trigger } from './types.ts';
 import {
   type Award,
   type AwardDetails,
@@ -7,6 +7,8 @@ import {
   readTooltip,
 } from './content/awards.ts';
 import { type BadgeDisplay, type CachedResult, displayFor } from './content/presentation.ts';
+import { comparePriority, tableView } from './content/priority.ts';
+import { watchBuild } from './content/reload.ts';
 
 type Timer = ReturnType<typeof setTimeout>;
 
@@ -35,7 +37,9 @@ const records = new Map<Element, Badge>();
 const answers = new Map<string, CachedResult>();
 const pending = new Set<string>();
 const attempted = new Set<string>();
-let mode: Mode = 'click';
+// Trusted clicks promote a visible comparison without interrupting the current tab.
+const requests = new Map<string, number>();
+let requestOrder = 0;
 let epoch = 0;
 let probe: FeeProbe | undefined;
 let active: Badge | undefined;
@@ -43,12 +47,15 @@ let floating: HTMLDivElement | undefined;
 let queueTimer: Timer | undefined;
 let scanTimer: Timer | undefined;
 let hoverTimer: Timer | undefined;
-let lookupTimer: Timer | undefined;
 let leaveTimer: Timer | undefined;
 let settleUntil = 0;
 let waitUntil = 0;
 let pausedUntil = 0;
 let lastKeyboard = 0;
+const build = watchBuild(
+  () => records.size > 0,
+  () => pending.size > 0 || pausedUntil > Date.now(),
+);
 
 function current(record: Badge): boolean {
   return (
@@ -75,16 +82,16 @@ const viewport =
         (entries) => {
           for (const entry of entries) {
             const record = records.get(entry.target);
-            if (record) record.inView = entry.isIntersecting && entry.intersectionRatio > 0;
+            if (record) record.inView = entry.isIntersecting && entry.intersectionRatio >= 0.5;
           }
           schedule();
         },
-        { threshold: [0, 0.01] },
+        { threshold: [0, 0.5] },
       )
     : null;
 
 function canStart(): boolean {
-  return mode === 'visible' && !document.hidden && document.hasFocus();
+  return !build.refreshing() && !document.hidden && document.hasFocus();
 }
 
 function schedule(settle = false): void {
@@ -93,16 +100,14 @@ function schedule(settle = false): void {
   queueTimer = setTimeout(nextVisible, Math.max(70, settleUntil - Date.now()));
 }
 
-function position(record: Badge): DOMRect | undefined {
+function position(record: Badge, headerBottom = 0): DOMRect | undefined {
   if ((viewport && !record.inView) || !current(record)) return;
   const rect = record.badge.getBoundingClientRect();
   if (
     rect.width <= 0 ||
     rect.height <= 0 ||
-    rect.bottom <= 0 ||
-    rect.right <= 0 ||
-    rect.top >= innerHeight ||
-    rect.left >= innerWidth
+    Math.min(rect.bottom, innerHeight) - Math.max(rect.top, headerBottom) < rect.height / 2 ||
+    Math.min(rect.right, innerWidth) - Math.max(rect.left, 0) < rect.width / 2
   )
     return;
   if (record.badge.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false)
@@ -117,7 +122,9 @@ function nextVisible(): void {
 
   // Sorting and scrolling can replace a badge or reassign it to a different award.
   const rows = [];
+  const tables = new Map<HTMLTableElement, ReturnType<typeof tableView>>();
   for (const record of records.values()) {
+    if (viewport && !record.inView) continue;
     const { badge } = record;
     const wantCash = !attempted.has(record.key) && !cached(record);
     const wantFee =
@@ -126,14 +133,31 @@ function nextVisible(): void {
       (badge.hasAttribute('data-grace-area-trigger') ||
         !!badge.closest('button.st-cabin-badge-host'));
     if (!wantCash && !wantFee) continue;
-    const rect = position(record);
-    if (rect) rows.push({ record, top: rect.top, left: rect.left, wantCash, wantFee });
+    const table = badge.closest('table');
+    if (!table) continue;
+    let view = tables.get(table);
+    if (!view) {
+      view = tableView(table);
+      tables.set(table, view);
+    }
+    const rect = position(record, view.top);
+    if (rect)
+      rows.push({
+        record,
+        top: rect.top,
+        left: rect.left,
+        wantCash,
+        wantFee,
+        sortedBy: view.sortedBy,
+        requested: requests.get(record.key) ?? Number.MAX_SAFE_INTEGER,
+      });
   }
-  rows.sort((a, b) => a.top - b.top || a.left - b.left);
+  rows.sort(comparePriority);
   const cash = rows.find((item) => item.wantCash);
   if (cash && !pending.size && pausedUntil <= Date.now()) {
-    if (Date.now() >= waitUntil) void lookup(cash.record, 'visible');
-    else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
+    if (Date.now() >= waitUntil) {
+      void lookup(cash.record, requests.has(cash.record.key) ? 'click' : 'visible');
+    } else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
   }
 
   // Cash lookups share route keys. Read local fees per individual award and
@@ -156,9 +180,21 @@ function nextVisible(): void {
 }
 
 async function lookup(record: Badge, trigger: Trigger): Promise<void> {
+  if (build.refreshing()) return;
   const { key, q } = record;
-  if (pending.has(key) || mode === 'off' || document.hidden || !current(record) || priced(record))
-    return;
+  if (pending.has(key) || document.hidden || !current(record) || priced(record)) return;
+  if (trigger === 'click') {
+    if (pausedUntil > Date.now()) return;
+    if (!requests.has(key)) requests.set(key, ++requestOrder);
+    // A retry must stay eligible if the current lookup is still running.
+    attempted.delete(key);
+    answers.delete(key);
+    if (pending.size || Date.now() < waitUntil) {
+      repaint();
+      schedule();
+      return;
+    }
+  }
   const generation = epoch;
   pending.add(key);
   repaint();
@@ -173,19 +209,25 @@ async function lookup(record: Badge, trigger: Trigger): Promise<void> {
   if (generation !== epoch) return;
   pending.delete(key);
 
-  if (result.error === 'busy' && mode === 'visible') {
+  if (result.error === 'busy') {
     // No search started. Wait until the worker becomes available.
     waitUntil = Date.now() + (result.waitMs || 1200);
-  } else if (result.error !== 'off') {
-    if (trigger === 'visible') attempted.add(key);
+  } else if (result.error !== 'cleared') {
+    requests.delete(key);
+    attempted.add(key);
     if (result.offer) {
       answers.set(key, result);
     } else {
       if (result.error === 'blocked') pausedUntil = result.until || Date.now() + 900_000;
-      answers.set(key, { error: result.error, expires: Date.now() + 60_000 });
+      // Keep the real failure reason available until retry.
+      answers.set(key, {
+        error: result.error,
+        expires: result.error === 'blocked' ? pausedUntil : Infinity,
+      });
     }
   }
   repaint();
+  if (result.error !== 'busy') void build.check();
   schedule();
 }
 
@@ -336,18 +378,27 @@ function paint(record: Badge): void {
   const row = probe?.record === record ? null : readTooltip(record);
   const display = displayFor(record, {
     entry: cached(record),
-    mode,
     pending: pending.has(key),
     paused: pausedUntil > Date.now(),
     attempted: attempted.has(key),
   });
-  if (chip.textContent !== display.label) chip.textContent = display.label;
-  chip.dataset.status = display.status;
+  if (chip.textContent !== display.label) {
+    const split = display.label.indexOf('/pt');
+    if (split < 0) chip.textContent = display.label;
+    else {
+      const unit = document.createElement('span');
+      unit.className = 'pl-unit';
+      unit.textContent = display.label.slice(split);
+      chip.replaceChildren(display.label.slice(0, split), unit);
+    }
+  }
+  if (chip.dataset.status !== display.status) chip.dataset.status = display.status;
   const hint =
     display.status === 'priced'
       ? '. Shift Enter opens Google Flights in a new tab.'
       : '. Shift Enter to check.';
-  chip.setAttribute('aria-label', display.lines.join('. ') + hint);
+  const description = display.lines.map((line) => line.replace(/\.$/, '')).join('. ') + hint;
+  if (chip.getAttribute('aria-label') !== description) chip.setAttribute('aria-label', description);
   if (row) {
     if (!record.tip || record.tip.parentNode !== row.parentNode) {
       record.tip?.remove();
@@ -375,7 +426,6 @@ function repaint(): void {
 
 function dismiss(): void {
   clearTimeout(hoverTimer);
-  clearTimeout(lookupTimer);
   clearTimeout(leaveTimer);
   if (active) active.showFloat = false;
   active = undefined;
@@ -391,13 +441,6 @@ function enter(record: Badge): void {
   dismiss();
   active = record;
   paint(record);
-  if (mode === 'hover') {
-    lookupTimer = setTimeout(() => {
-      if (active === record && document.hasFocus() && mode === 'hover' && !cached(record)) {
-        void lookup(record, 'hover');
-      }
-    }, 850);
-  }
   hoverTimer = setTimeout(() => {
     if (active === record) {
       record.showFloat = true;
@@ -408,7 +451,6 @@ function enter(record: Badge): void {
 
 function leave(record: Badge): void {
   if (active !== record) return;
-  clearTimeout(lookupTimer);
   clearTimeout(hoverTimer);
   clearTimeout(leaveTimer);
   const close = () => {
@@ -513,6 +555,7 @@ function ownMutation(change: MutationRecord): boolean {
 
 const watch = new MutationObserver((changes) => {
   if (changes.every(ownMutation)) return;
+  if (changes.some((change) => change.attributeName === 'aria-sort')) schedule(true);
   if (active) paint(active);
   if (!scanTimer) {
     scanTimer = setTimeout(() => {
@@ -550,45 +593,37 @@ window.addEventListener('focus', () => schedule(true));
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.mode) {
-    const value: unknown = changes.mode.newValue;
-    mode = isMode(value) ? value : 'click';
-    endProbe();
-    dismiss();
-  }
-  if (changes.cleared) {
-    endProbe();
-    epoch++;
-    answers.clear();
-    pending.clear();
-    attempted.clear();
-    dismiss();
-    records.forEach((record) => {
-      record.details = null;
-      record.feeChecked = false;
-    });
-  }
+  if (changes.pointLensReload) build.onChange(changes.pointLensReload.newValue);
+  if (!changes.cleared) return;
+  endProbe();
+  epoch++;
+  answers.clear();
+  pending.clear();
+  attempted.clear();
+  requests.clear();
+  dismiss();
+  records.forEach((record) => {
+    record.details = null;
+    record.feeChecked = false;
+  });
   repaint();
   schedule(true);
 });
 
-void chrome.storage.local.get('mode').then((settings) => {
-  mode = isMode(settings.mode) ? settings.mode : 'click';
-  watch.observe(document.body, {
-    subtree: true,
-    childList: true,
-    characterData: true,
-    attributes: true,
-    attributeFilter: ['data-col-id', 'aria-describedby', 'data-state'],
-  });
-  schedule(true);
-  scan();
-  setInterval(() => {
-    if (document.hidden) return;
-    repaint();
-    if (pausedUntil && pausedUntil <= Date.now()) {
-      pausedUntil = 0;
-      schedule();
-    }
-  }, 30_000);
+watch.observe(document.body, {
+  subtree: true,
+  childList: true,
+  characterData: true,
+  attributes: true,
+  attributeFilter: ['data-col-id', 'aria-sort', 'aria-describedby', 'data-state'],
 });
+schedule(true);
+scan();
+setInterval(() => {
+  if (document.hidden) return;
+  repaint();
+  if (pausedUntil && pausedUntil <= Date.now()) {
+    pausedUntil = 0;
+    schedule();
+  }
+}, 30_000);

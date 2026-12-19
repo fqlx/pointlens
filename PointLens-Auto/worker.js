@@ -46,6 +46,50 @@
     return url.href;
   }
 
+  // src/reload.ts
+  var validId = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  async function localBuild() {
+    try {
+      const response = await fetch(chrome.runtime.getURL("build.json"), {
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.timeout(1500)
+      });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data && typeof data === "object" && "id" in data && validId(data.id)) return data.id;
+    } catch {
+    }
+    return void 0;
+  }
+  var restarting = false;
+  var acknowledged = false;
+  function restartingExtension() {
+    return restarting;
+  }
+  async function checkBuild(contentId) {
+    if (!validId(contentId) || chrome.runtime.getManifest().update_url) return false;
+    if (restarting) return true;
+    const id = await localBuild();
+    if (!id) return false;
+    if (id === "9e7e926042268e0498d3d87a35440740ca8cdd5288cb3bdce0e7fe534250ac86" && id === contentId) {
+      if (!acknowledged) {
+        await chrome.storage.local.remove("pointLensReload");
+        acknowledged = true;
+      }
+      return false;
+    }
+    const { job, pause } = await chrome.storage.session.get(["job", "pause"]);
+    if (job || typeof pause === "number" && pause > Date.now()) return false;
+    const transition = contentId + ":" + id;
+    const { pointLensReload } = await chrome.storage.local.get("pointLensReload");
+    if (pointLensReload === transition) return false;
+    await chrome.storage.local.set({ pointLensReload: transition });
+    restarting = true;
+    setTimeout(() => chrome.runtime.reload(), 200);
+    return true;
+  }
+
   // src/worker.ts
   var session = chrome.storage.session;
   var readSession = (keys) => session.get(keys);
@@ -54,7 +98,7 @@
   var seats = (url) => /^https:\/\/(?:www\.)?seats\.aero\//.test(url ?? "");
   var flight = (url) => typeof url === "string" && /^https:\/\/www\.google\.com\/travel\/flights(?:\/|[?#]|$)/.test(url);
   var record = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-  var isTrigger = (value) => value === "visible" || value === "hover" || value === "click";
+  var isTrigger = (value) => value === "visible" || value === "click";
   var lock = Promise.resolve();
   var timer;
   function ordered(fn) {
@@ -125,10 +169,9 @@
   }
   var silentTimeout = (job) => finish(job, { error: job.trigger === "visible" ? "blocked" : "timeout" });
   async function lookup(q, trigger, sourceId, reply) {
+    if (restartingExtension()) return reply({ error: "busy", waitMs: 1500 });
     const key2 = priceKey(q);
     const data = await readSession([key2, "pause", "lastOpen"]);
-    const { mode = "click" } = await chrome.storage.local.get("mode");
-    if (mode === "off" || trigger !== "click" && mode !== trigger) return reply({ error: "off" });
     const cached = data[key2];
     if (cached && cached.expires > Date.now()) return reply(publicQuote(cached));
     if (data.pause && data.pause > Date.now()) return reply({ error: "blocked", until: data.pause });
@@ -183,6 +226,11 @@
     return { cash, seller, fare, time: choice.time, stops: choice.stops };
   }
   async function handle(msg, sender, reply) {
+    if (msg.type === "checkBuild") {
+      if (!seats(sender.url) || !sender.tab?.active || sender.tab.id === void 0)
+        return reply(null);
+      return reply({ reloading: await checkBuild(msg.id) });
+    }
     if (seats(sender.url) && sender.tab && (msg.type === "lookup" || msg.type === "openComparison")) {
       if (!valid(msg.q) || sender.tab.id === void 0) return reply({ error: "invalid" });
       const { from, to, date, cabin, stops } = msg.q;
@@ -193,7 +241,7 @@
     }
     const job = await current();
     if (sender.url === chrome.runtime.getURL("popup.html") && msg.type === "clear") {
-      if (job) await finish(job, { error: "off" });
+      if (job) await finish(job, { error: "cleared" });
       const keys = Object.keys(await session.get(null)).filter((k) => k.startsWith("price:"));
       await session.remove(keys);
       await chrome.storage.local.set({ cleared: Date.now() });
@@ -246,16 +294,7 @@
     return ordered(async () => {
       const job = await current();
       if (job?.tab === id) await finish(job, { error: "closed" }, true);
-      else if (job?.owner === id) await finish(job, { error: "off" });
-    });
-  });
-  chrome.storage.onChanged.addListener((change, area) => {
-    if (area !== "local" || !change.mode) return;
-    const mode = change.mode.newValue;
-    ordered(async () => {
-      const job = await current();
-      if (job && (mode === "off" || job.trigger === "visible" && mode !== "visible"))
-        await finish(job, { error: "off" });
+      else if (job?.owner === id) await finish(job, { error: "cleared" });
     });
   });
   chrome.alarms.onAlarm.addListener((alarm) => {

@@ -1,13 +1,24 @@
 import { cabins, cpp, money } from '../core.ts';
-import type { LookupError, Mode, Quote } from '../types.ts';
+import type { LookupError, Quote } from '../types.ts';
 import type { Award, AwardDetails } from './awards.ts';
 
 export type CachedResult = Quote | { error: LookupError; expires: number };
 
 export interface BadgeDisplay {
   label: string;
-  status: 'priced' | 'empty' | 'loading' | 'ready';
+  status: 'priced' | 'empty' | 'loading';
   lines: [string, ...string[]];
+}
+
+// Keep the same badge while a fare waits and while its tab is working.
+function loading(checking: boolean): BadgeDisplay {
+  return {
+    label: '…',
+    status: 'loading',
+    lines: checking
+      ? ['Checking Google Flights', 'Looking for an airline seller in USD']
+      : ['Queued for Google Flights', 'Visible awards are checked one at a time'],
+  };
 }
 
 const problems: Record<LookupError, string> = {
@@ -20,14 +31,13 @@ const problems: Record<LookupError, string> = {
   busy: 'Another lookup just started. Try again shortly.',
   invalid: 'Check the airports and date.',
   failed: 'Search unavailable. Check Google Flights site access.',
-  off: 'Searches paused in PointLens.',
+  cleared: 'Prices cleared.',
   missing: 'The Google Flights comparison link is unavailable.',
   expired: 'Click Retry for a fresh comparison.',
 };
 
 interface DisplayState {
   entry: CachedResult | undefined;
-  mode: Mode;
   pending: boolean;
   paused: boolean;
   attempted: boolean;
@@ -37,12 +47,12 @@ export function displayFor(
   award: Award & { details: AwardDetails | null; linkError?: boolean },
   state: DisplayState,
 ): BadgeDisplay {
-  const { entry, mode, pending, attempted, paused } = state;
+  const { entry, pending, attempted, paused } = state;
   if (entry && 'offer' in entry) {
     const { offer } = entry;
     const fee = award.details?.fee ?? null;
     const points = award.details?.points ?? award.points;
-    const cents = cpp(offer.cash, fee, points).toFixed(2) + '¢';
+    const cents = cpp(offer.cash, fee, points).toFixed(2) + '¢/pt';
     const feeText =
       fee == null ? 'before fees · USD fee unavailable' : `after ${money(fee)} in award fees`;
     const stops =
@@ -52,7 +62,7 @@ export function displayFor(
       status: 'priced',
       lines: [
         `${money(offer.cash)} USD · ${offer.seller}`,
-        `${cents}/pt · ${feeText}`,
+        `${cents} · ${feeText}`,
         [offer.time, stops, offer.fare || cabins[award.q.cabin]].join(' · '),
         award.linkError
           ? 'Could not open Google Flights. Try again.'
@@ -60,15 +70,8 @@ export function displayFor(
       ],
     };
   }
-  if (mode === 'off') return { label: 'Off', status: 'empty', lines: [problems.off] };
-  if (pending) {
-    return {
-      label: '…',
-      status: 'loading',
-      lines: ['Checking Google Flights…', 'Looking for an airline seller in USD.'],
-    };
-  }
-  if (mode === 'visible' && paused) {
+  if (pending) return loading(true);
+  if (paused) {
     return { label: 'Pause', status: 'empty', lines: [problems.blocked] };
   }
   if (entry) {
@@ -78,20 +81,6 @@ export function displayFor(
       lines: [problems[entry.error] ?? problems.failed, 'No price used.'],
     };
   }
-  if (mode === 'visible') {
-    if (attempted) return { label: 'Retry', status: 'empty', lines: [problems.expired] };
-    return {
-      label: '¢/pt',
-      status: 'ready',
-      lines: ['Queued for Google Flights.', 'Visible awards are checked one at a time.'],
-    };
-  }
-  return {
-    label: mode === 'click' ? 'Check $' : '¢/pt',
-    status: 'ready',
-    lines: [
-      mode === 'hover' ? 'Hover to compare a cash fare.' : 'Click Check $ to compare a cash fare.',
-      'One Google Flights tab will open in the background.',
-    ],
-  };
+  if (attempted) return { label: 'Retry', status: 'empty', lines: [problems.expired] };
+  return loading(false);
 }

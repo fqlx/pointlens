@@ -5,9 +5,8 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import type { Mode, Query, Trigger, LookupResult } from '../src/types.ts';
+import type { Query, Trigger, LookupResult } from '../src/types.ts';
 
-type StorageChange = (change: { mode: { newValue: Mode; oldValue?: Mode } }, area: 'local') => void;
 type Lookup = { type: 'lookup'; trigger: Trigger; q: Query };
 const bundle = readFileSync(join(import.meta.dirname, '../PointLens-Auto/content.js'), 'utf8');
 
@@ -92,7 +91,8 @@ async function setup(
   }
 
   const calls: [string, Trigger, string][] = [];
-  let changed: StorageChange = () => assert.fail('missing storage listener');
+  type Notify = (change: { cleared: { newValue: number } }, area: 'local') => void;
+  let changed: Notify = () => assert.fail('missing storage listener');
   let inFlight = 0,
     peak = 0;
   const chrome = {
@@ -116,13 +116,8 @@ async function setup(
     },
     storage: {
       onChanged: {
-        addListener(fn: StorageChange) {
+        addListener(fn: Notify) {
           changed = fn;
-        },
-      },
-      local: {
-        async get() {
-          return { mode: 'visible' };
         },
       },
     },
@@ -154,8 +149,8 @@ async function setup(
     assert.equal(peak, 1, 'wait for the previous worker response before starting another lookup');
   }
 
-  await pause(20);
-  scroll();
+  // A browser reports the initial intersections without a scroll or pointer event.
+  observers.forEach((observer) => observer.notify());
   return { window, document, body, visible, scroll, expectLookups, rates, calls, changed };
 }
 
@@ -181,15 +176,15 @@ test('tab switch during dispatch keeps all programs queued and resumes once on r
   window.dispatchEvent(new window.Event('focus'));
   await expectLookups([10, 11]);
   assert.deepEqual(requests, ['2027-02-10', '2027-02-10', '2027-02-11']);
-  assert.deepEqual(rates().slice(0, 3), ['1.15¢*', '1.32¢*', '1.15¢*']);
+  assert.deepEqual(rates().slice(0, 3), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*']);
 });
 
-test('visible mode shares quotes, prices new rows serially and stops when disabled', async (t) => {
+test('prices load on initial intersection, share quotes, and follow new visible rows', async (t) => {
   const { window, document, body, visible, scroll, expectLookups, rates, calls, changed } =
     await setup(t);
   await expectLookups([10, 11]);
-  assert.deepEqual(rates().slice(0, 3), ['1.15¢*', '1.32¢*', '1.15¢*']);
-  assert.doesNotMatch(rates()[3] ?? '', /¢\*/);
+  assert.deepEqual(rates().slice(0, 3), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*']);
+  assert.equal(rates()[3], '…');
 
   visible.delete('10');
   visible.add('12');
@@ -205,14 +200,56 @@ test('visible mode shares quotes, prices new rows serially and stops when disabl
   document.hasFocus = () => true;
   window.dispatchEvent(new window.Event('focus'));
   await expectLookups([10, 11, 12]);
-  assert.equal(rates()[3], '1.15¢*');
+  assert.equal(rates()[3], '1.15¢/pt*');
 
-  changed({ mode: { oldValue: 'visible', newValue: 'off' } }, 'local');
   visible.add('13');
   body.insertAdjacentHTML('beforeend', row(13));
   await pause(200);
   scroll();
-  await pause(1800);
-  assert.equal(calls.length, 3, 'no fare searches after switching off');
-  assert.equal(rates()[4], 'Off');
+  await expectLookups([10, 11, 12, 13]);
+  assert.equal(rates()[4], '1.15¢/pt*');
+
+  changed({ cleared: { newValue: Date.now() } }, 'local');
+  assert.deepEqual(rates(), Array(5).fill('…'));
+  await expectLookups([10, 11, 11, 12, 12, 13, 13]);
+  assert.deepEqual(rates(), ['…', '…', '1.15¢/pt*', '1.15¢/pt*', '1.15¢/pt*']);
+});
+
+test('queued and active awards share the ellipsis until each comparison finishes', async (t) => {
+  const snapshots: { text: string | null; state: string | undefined; hint: string | null }[][] = [];
+  const { rates, expectLookups } = await setup(t, (_q, doc) => {
+    snapshots.push(
+      Array.from(doc.querySelectorAll<HTMLElement>('.pl-rate'), (chip) => ({
+        text: chip.textContent,
+        state: chip.dataset.status,
+        hint: chip.getAttribute('aria-label'),
+      })),
+    );
+    return undefined;
+  });
+  assert.deepEqual(rates(), Array(4).fill('…'));
+  await expectLookups([10, 11]);
+  const [first, second] = snapshots;
+  assert.ok(first && second);
+  assert.ok(first.every((chip) => chip.text === '…' && chip.state === 'loading'));
+  assert.match(first[0]?.hint ?? '', /Checking Google Flights/);
+  assert.match(first[2]?.hint ?? '', /Queued for Google Flights/);
+  assert.deepEqual(
+    second.map((chip) => chip.text),
+    ['1.15¢/pt*', '1.32¢/pt*', '…', '…'],
+  );
+  assert.deepEqual(rates(), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*', '…']);
+});
+
+test('failed and paused checks stop showing loading dots', async (t) => {
+  const states: (string | null)[][] = [];
+  const { rates } = await setup(t, (q, doc) => {
+    states.push(Array.from(doc.querySelectorAll('.pl-rate'), (chip) => chip.textContent));
+    return q.date.endsWith('-10') ? { error: 'timeout' } : { error: 'blocked' };
+  });
+  const deadline = Date.now() + 3000;
+  // A verification pause supersedes any pending checks.
+  while (!rates().includes('Pause') && Date.now() < deadline) await pause(25);
+  assert.deepEqual(states[1], ['Retry', 'Retry', '…', '…']);
+  assert.deepEqual(rates(), Array(4).fill('Pause'));
 });

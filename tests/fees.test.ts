@@ -5,9 +5,8 @@ import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import type { Mode, Query, Trigger } from '../src/types.ts';
+import type { Query, Trigger } from '../src/types.ts';
 
-type StorageChange = (change: { mode: { newValue: Mode; oldValue?: Mode } }, area: 'local') => void;
 type Lookup = { type: 'lookup'; trigger: Trigger; q: Query };
 const bundle = readFileSync(join(import.meta.dirname, '../PointLens-Auto/content.js'), 'utf8');
 
@@ -154,7 +153,6 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
   };
   Object.assign(window, view);
 
-  let changed: StorageChange = () => assert.fail('missing storage listener');
   const chrome = {
     runtime: {
       async sendMessage(msg: Lookup) {
@@ -169,18 +167,7 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
         return { offer, expires: Date.now() + 900000 };
       },
     },
-    storage: {
-      local: {
-        async get() {
-          return { mode: 'visible' };
-        },
-      },
-      onChanged: {
-        addListener(fn: StorageChange) {
-          changed = fn;
-        },
-      },
-    },
+    storage: { onChanged: { addListener() {} } },
   };
   const context = vm.createContext({
     ...view,
@@ -197,8 +184,9 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
     setInterval() {},
   });
   vm.runInContext(bundle, context, { filename: 'content.js' });
-  const stop = () => changed({ mode: { oldValue: 'visible', newValue: 'off' } }, 'local');
-  t.after(stop);
+  t.after(() => {
+    Object.assign(document, { hidden: true });
+  });
   await pause(650);
   assert.equal(opens.length + lookups.length, 0, 'background tabs leave the site alone');
   Object.assign(document, { hidden: false });
@@ -210,13 +198,13 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
     () =>
       opens.includes('United') &&
       closed() &&
-      chip(0)?.textContent === '2.75¢' &&
-      chip(1)?.textContent === '2.69¢',
+      chip(0)?.textContent === '2.75¢/pt' &&
+      chip(1)?.textContent === '2.69¢/pt',
     'apply each fee separately using 36,250 points rather than 36,300',
   );
   assert.equal(
     chip(2)?.textContent,
-    '2.76¢*',
+    '2.76¢/pt*',
     'a zero explicitly marked unknown is not a free award',
   );
   assert.equal(opens.includes('Delta'), false, 'offscreen rows must not open tooltips');
@@ -227,12 +215,12 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
   badgeAt(badges, 0).dataset.amount = '250.00';
   source(badgeAt(badges, 0)).textContent = 'Alaska';
   await eventually(
-    () => chip(0)?.textContent === '2.07¢' && closed(),
+    () => chip(0)?.textContent === '2.07¢/pt' && closed(),
     'refresh fees when a program changes',
   );
   assert.equal(
     chip(1)?.textContent,
-    '2.69¢',
+    '2.69¢/pt',
     'identical program and points can have different fees',
   );
   assert.equal(lookups.length, 1, 'a different program does not require another cash search');
@@ -251,7 +239,7 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
   visible.add(badgeAt(badges, 3));
   window.dispatchEvent(new window.Event('scroll'));
   observers.forEach((observer) => observer.notify());
-  await eventually(() => chip(3)?.textContent === '2.55¢', 'read the newly visible award');
+  await eventually(() => chip(3)?.textContent === '2.55¢/pt', 'read the newly visible award');
   await pause(300);
   assert.ok(last.querySelector('[data-reka-popper-content-wrapper]'), 'respect the user’s hover');
   assert.equal(last.hasAttribute('data-pl-reading'), false);
@@ -267,11 +255,11 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
     '<html><body><table><tbody></tbody></table></body></html>',
   );
   const rows = [
-    ['36,250 pts', '+ $5.60 USD', '2.75¢'],
-    ['36,550 pts', '+ $99.60 USD', '2.76¢*'],
-    ['36,250 pts', '+ $60.00 CAD', '2.76¢*'],
-    ['36,250 pts', '+ $0.00 USD', '2.76¢*'],
-    ['36,250 pts', 'No taxes or fees', '2.76¢'],
+    ['36,250 pts', '+ $5.60 USD', '2.75¢/pt'],
+    ['36,550 pts', '+ $99.60 USD', '2.76¢/pt*'],
+    ['36,250 pts', '+ $60.00 CAD', '2.76¢/pt*'],
+    ['36,250 pts', '+ $0.00 USD', '2.76¢/pt*'],
+    ['36,250 pts', 'No taxes or fees', '2.76¢/pt'],
   ];
   const body = document.querySelector('tbody');
   assert.ok(body);
@@ -282,7 +270,6 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
   let opened = 0,
     closed = 0,
     queries = 0;
-  let change: StorageChange = () => assert.fail('missing storage listener');
   for (const [i, badge] of badges.entries()) {
     badge.getBoundingClientRect = () => ({
       width: 114,
@@ -334,18 +321,7 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
         };
       },
     },
-    storage: {
-      local: {
-        async get() {
-          return { mode: 'visible' };
-        },
-      },
-      onChanged: {
-        addListener(fn: StorageChange) {
-          change = fn;
-        },
-      },
-    },
+    storage: { onChanged: { addListener() {} } },
   };
   const context = vm.createContext({
     window,
@@ -364,7 +340,9 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
     setInterval() {},
   });
   vm.runInContext(bundle, context, { filename: 'content.js' });
-  t.after(() => change({ mode: { newValue: 'off' } }, 'local'));
+  t.after(() => {
+    Object.assign(document, { hidden: true });
+  });
   await eventually(
     () => closed === rows.length && !document.querySelector('[data-pl-reading]'),
     'all local tooltip checks close',

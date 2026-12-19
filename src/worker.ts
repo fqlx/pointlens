@@ -1,11 +1,11 @@
 import type { BrowserTab, Sender } from './browser.d.ts';
 import * as P from './core.ts';
+import { checkBuild, restartingExtension } from './reload.ts';
 import type {
   Query,
   Offer,
   Choice,
   SearchJob,
-  Mode,
   Trigger,
   Quote,
   LookupResult,
@@ -29,7 +29,7 @@ interface SessionState {
   lastOpen?: number;
   [key: PriceKey]: CachedQuote | undefined;
 }
-type Reply = (response: LookupResult | Job | { ok: true } | null) => void;
+type Reply = (response: LookupResult | Job | { ok: true } | { reloading: boolean } | null) => void;
 type Interruption = 'cancelled' | 'closed';
 interface ManagedTab {
   tab: number;
@@ -47,8 +47,7 @@ const flight = (url: unknown): url is string =>
   typeof url === 'string' && /^https:\/\/www\.google\.com\/travel\/flights(?:\/|[?#]|$)/.test(url);
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
-const isTrigger = (value: unknown): value is Trigger =>
-  value === 'visible' || value === 'hover' || value === 'click';
+const isTrigger = (value: unknown): value is Trigger => value === 'visible' || value === 'click';
 
 let lock = Promise.resolve();
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -142,10 +141,9 @@ const silentTimeout = (job: Job) =>
   finish(job, { error: job.trigger === 'visible' ? 'blocked' : 'timeout' });
 
 async function lookup(q: Query, trigger: Trigger, sourceId: number, reply: Reply): Promise<void> {
+  if (restartingExtension()) return reply({ error: 'busy', waitMs: 1500 });
   const key = priceKey(q);
   const data = await readSession([key, 'pause', 'lastOpen']);
-  const { mode = 'click' } = (await chrome.storage.local.get('mode')) as { mode?: Mode };
-  if (mode === 'off' || (trigger !== 'click' && mode !== trigger)) return reply({ error: 'off' });
   const cached = data[key];
   if (cached && cached.expires > Date.now()) return reply(publicQuote(cached));
   if (data.pause && data.pause > Date.now()) return reply({ error: 'blocked', until: data.pause });
@@ -230,6 +228,11 @@ function selectedOffer(value: unknown, choice?: Selected): Offer | undefined {
 }
 
 async function handle(msg: Record<string, unknown>, sender: Sender, reply: Reply): Promise<void> {
+  if (msg.type === 'checkBuild') {
+    if (!seats(sender.url) || !sender.tab?.active || sender.tab.id === undefined)
+      return reply(null);
+    return reply({ reloading: await checkBuild(msg.id) });
+  }
   if (seats(sender.url) && sender.tab && (msg.type === 'lookup' || msg.type === 'openComparison')) {
     if (!P.valid(msg.q) || sender.tab.id === undefined) return reply({ error: 'invalid' });
     const { from, to, date, cabin, stops } = msg.q;
@@ -241,7 +244,7 @@ async function handle(msg: Record<string, unknown>, sender: Sender, reply: Reply
 
   const job = await current();
   if (sender.url === chrome.runtime.getURL('popup.html') && msg.type === 'clear') {
-    if (job) await finish(job, { error: 'off' });
+    if (job) await finish(job, { error: 'cleared' });
     const keys = Object.keys(await session.get(null)).filter((k) => k.startsWith('price:'));
     await session.remove(keys);
     await chrome.storage.local.set({ cleared: Date.now() });
@@ -303,16 +306,7 @@ chrome.tabs.onRemoved.addListener((id) => {
   return ordered(async () => {
     const job = await current();
     if (job?.tab === id) await finish(job, { error: 'closed' }, true);
-    else if (job?.owner === id) await finish(job, { error: 'off' });
-  });
-});
-chrome.storage.onChanged.addListener((change, area) => {
-  if (area !== 'local' || !change.mode) return;
-  const mode: unknown = change.mode.newValue;
-  ordered(async () => {
-    const job = await current();
-    if (job && (mode === 'off' || (job.trigger === 'visible' && mode !== 'visible')))
-      await finish(job, { error: 'off' });
+    else if (job?.owner === id) await finish(job, { error: 'cleared' });
   });
 });
 chrome.alarms.onAlarm.addListener((alarm) => {

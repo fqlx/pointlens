@@ -172,6 +172,45 @@ function sellerCard(button: HTMLButtonElement, body: HTMLElement): HTMLElement |
   return null;
 }
 
+// A fare card may contain a cheaper downgrade above the requested cabin.
+// Check the individual button and the nearest single-offer container.
+function downgrade(button: HTMLButtonElement, card: HTMLElement) {
+  if (/continue anyway/i.test(button.innerText)) return true;
+  for (let node = button.parentElement; node; node = node.parentElement) {
+    if (node.querySelectorAll(bookingSelector).length > 1) break;
+    if (/continue anyway|not included:\s*(?:business|first|premium economy)/i.test(node.innerText))
+      return true;
+    if (node === card) break;
+  }
+  return false;
+}
+
+function* airlineOffers(doc: Document, choice: Omit<Choice, 'rank'>) {
+  const carriers = choice.carrier.split(/, | and | \/ /);
+  for (const button of doc.querySelectorAll<HTMLButtonElement>(bookingSelector)) {
+    if (!rendered(button) || button.closest('[aria-hidden="true"]') || button.disabled) continue;
+    const card = sellerCard(button, doc.body);
+    if (!card || downgrade(button, card)) continue;
+    const title = label(button);
+    const offer = parseOffer(title, card.innerText.split('\n', 2).join(' '));
+    if (!offer || !carriers.some((carrier) => same(carrier, offer.seller))) continue;
+
+    const single =
+      !offer.fare &&
+      / airline for /i.test(title) &&
+      card.querySelectorAll(bookingSelector).length === 1;
+    yield { offer, single, card };
+  }
+}
+
+function fareCabin(offer: SellerOffer): string | undefined {
+  if (same(offer.seller, 'Delta')) {
+    if (/^Delta One(?: Classic| Extra)?$/i.test(offer.fare)) return 'Business';
+    if (/^Delta Premium Select\b/i.test(offer.fare)) return 'Premium economy';
+  }
+  return offer.fare.match(/\b(Premium Economy|Economy|Business|First)\b/i)?.[1];
+}
+
 export function directOffers(doc: Document, q: Query, choice: Omit<Choice, 'rank'>): Offer[] {
   const trip = selectedTrip(doc, q, choice);
   if (!trip) return [];
@@ -184,29 +223,114 @@ export function directOffers(doc: Document, q: Query, choice: Omit<Choice, 'rank
     choice.firstClass === true &&
     /\bFirst Class\b/i.test(trip) &&
     !/\b(?:Economy|Premium)\b/i.test(trip);
-  const carriers = choice.carrier.split(/, | and | \/ /);
   const found: Offer[] = [];
-  for (const button of doc.querySelectorAll<HTMLButtonElement>(bookingSelector)) {
-    if (!rendered(button) || button.closest('[aria-hidden="true"]') || button.disabled) continue;
-    const card = sellerCard(button, doc.body);
-    if (!card) continue;
-    const title = label(button);
-    const offer = parseOffer(title, card.innerText.split('\n', 2).join(' '));
-    if (!offer || !carriers.some((carrier) => same(carrier, offer.seller))) continue;
-
-    // A single airline card may also sell a downgrade. Check each fare.
-    const cabin = offer.fare.match(/\b(Premium Economy|Economy|Business|First)\b/i)?.[1];
-    if (
-      firstInBusiness &&
-      (cabin?.toLowerCase() === 'first' ||
-        (!offer.fare &&
-          / airline for /i.test(title) &&
-          card.querySelectorAll(bookingSelector).length === 1))
-    ) {
+  for (const { offer, single } of airlineOffers(doc, choice)) {
+    const cabin = fareCabin(offer);
+    if (firstInBusiness && (cabin?.toLowerCase() === 'first' || single)) {
       found.push({ ...offer, fare: offer.fare || 'First Class', time: choice.time, stops: 0 });
     } else if (cabin ? hasCabin(cabin, q.cabin) : q.cabin === 'economy') {
       found.push({ ...offer, time: choice.time, stops: choice.stops });
     }
   }
   return found.sort((a, b) => a.cash - b.cash);
+}
+
+// Some airline offers omit the fare name. The coarse booking summary must
+// match before opening flight details, which replace it with per-leg data.
+export interface DetailsCheck {
+  button: HTMLButtonElement;
+  description: string;
+  offer: Offer;
+}
+
+function singleBusinessSeller(doc: Document, choice: Omit<Choice, 'rank'>) {
+  const [seller, extra] = airlineOffers(doc, choice);
+  if (!seller?.single || extra) return;
+  const [amount, second] = clean(seller.card.innerText).match(/\$[\d,.]+/g) ?? [];
+  if (!amount || second || dollars(amount.slice(1)) !== seller.offer.cash) return;
+  return seller.offer;
+}
+
+export function detailsCheck(
+  doc: Document,
+  q: Query,
+  choice: Omit<Choice, 'rank'>,
+): DetailsCheck | undefined {
+  if (q.cabin !== 'business' || choice.firstClass || !selectedTrip(doc, q, choice)) return;
+  const seller = singleBusinessSeller(doc, choice);
+  if (!seller) return;
+  const controls = Array.from(
+    doc.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label^="Flight details. Departing flight"][aria-expanded="false"]',
+    ),
+  ).filter(rendered);
+  const [button] = controls;
+  if (!button || controls.length !== 1 || button.disabled || button.closest('[aria-hidden="true"]'))
+    return;
+  const description = label(button);
+  if (
+    !description.includes('at ' + choice.time + ' on ') ||
+    !description.includes(', ' + longDay.format(new Date(q.date)) + '.')
+  )
+    return;
+  return {
+    button,
+    description,
+    offer: { ...seller, time: choice.time, stops: choice.stops, fare: 'Business Class' },
+  };
+}
+
+export function expandedBusiness(
+  doc: Document,
+  q: Query,
+  choice: Omit<Choice, 'rank'>,
+  check: DetailsCheck,
+): Offer | undefined {
+  const { button, description, offer } = check;
+  if (q.cabin !== 'business' || button.ownerDocument !== doc) return;
+  // Google can replace the toggle element while expanding a flight.
+  const expanded = Array.from(
+    doc.querySelectorAll(
+      'button[aria-label^="Flight details. Departing flight"][aria-expanded="true"]',
+    ),
+  ).filter(rendered);
+  if (expanded.length !== 1 || label(expanded[0]) !== description) return;
+  const seller = singleBusinessSeller(doc, choice);
+  if (!seller || seller.seller !== offer.seller || seller.cash !== offer.cash) return;
+  const [prefix = '', selected, duplicate] = clean(doc.body.innerText).split('Selected flights');
+  if (
+    !selected ||
+    duplicate !== undefined ||
+    !/One way\s*Business Class\s+1 passenger\b/i.test(prefix)
+  )
+    return;
+  const [trip, tail] = selected.split('Change flight');
+  if (
+    !trip ||
+    !tail ||
+    unsupported.test(trip) ||
+    /\b(?:Economy|First Class|Premium Select)\b/i.test(trip)
+  )
+    return;
+  const date = trip.match(/Departing flight [A-Za-z]{3}, ([A-Za-z]{3} \d{1,2})\b/)?.[1];
+  if (
+    date !== shortDay.format(new Date(q.date)) ||
+    trip.match(/\d{1,2}:\d\d [AP]M/)?.[0] !== choice.time
+  )
+    return;
+
+  const legs = trip.split('Travel time:');
+  if (legs.length !== choice.stops + 2) return;
+  // A layover can print its airport code an extra time. Only use the
+  // departure immediately before each duration and its first arrival.
+  let origin = q.from;
+  for (let i = 0; i <= choice.stops; i++) {
+    const leg = legs[i + 1];
+    if (!legs[i]?.trimEnd().endsWith('(' + origin + ')') || !leg) return;
+    const destination = leg.match(/\(([A-Z]{3})\)/)?.[1];
+    if (!destination || leg.match(/\bBusiness Class\b/gi)?.length !== 1) return;
+    origin = destination;
+  }
+  if (origin !== q.to) return;
+  return offer;
 }

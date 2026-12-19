@@ -1,7 +1,7 @@
 /** Shared data contracts between the award table, the worker and Google Flights. */
 export type Cabin = 'economy' | 'premium' | 'business' | 'first';
-export type Mode = 'click' | 'hover' | 'visible' | 'off';
-export type Trigger = Exclude<Mode, 'off'>;
+/** Automatic lookup or an explicit request from a badge. */
+export type Trigger = 'visible' | 'click';
 export interface Query {
   from: string;
   to: string;
@@ -37,7 +37,7 @@ export interface Quote {
 }
 export type LookupError =
   | 'invalid'
-  | 'off'
+  | 'cleared'
   | 'blocked'
   | 'cancelled'
   | 'closed'
@@ -51,7 +51,3 @@ export type LookupError =
 export type LookupResult =
   | Quote
   | { error: LookupError; waitMs?: number; until?: number; offer?: never; expires?: never };
-
-export function isMode(value: unknown): value is Mode {
-  return value === 'click' || value === 'hover' || value === 'visible' || value === 'off';
-}

@@ -76,6 +76,7 @@ async function compare(job: SearchJob): Promise<void> {
   let observedHidden = false;
   let cabinMenu: CabinMenu = 'closed';
   let choice = job.choice;
+  let details: FlightView.DetailsCheck | undefined;
   let signature = '';
   let since = 0;
 
@@ -140,9 +141,21 @@ async function compare(job: SearchJob): Promise<void> {
     }
 
     if (choice) {
-      const [offer] = FlightView.directOffers(document, q, choice);
-      if (!offer) signature = '';
-      else if (stable(JSON.stringify(offer), offerStableMs)) return end({ error: null, offer });
+      const offer = details
+        ? FlightView.expandedBusiness(document, q, choice, details)
+        : FlightView.directOffers(document, q, choice)[0];
+      if (offer) {
+        if (stable(JSON.stringify(offer), offerStableMs)) return end({ error: null, offer });
+      } else if (!details) {
+        const check = FlightView.detailsCheck(document, q, choice);
+        if (!check) signature = '';
+        else if (stable(JSON.stringify([check.description, check.offer]), offerStableMs)) {
+          details = check;
+          // This is only the selected itinerary's disclosure, never a booking button.
+          check.button.click();
+          signature = '';
+        }
+      } else signature = '';
     } else if (
       q.cabin === 'premium' &&
       cabinMenu !== 'selected' &&

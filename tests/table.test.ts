@@ -5,9 +5,8 @@ import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import type { Mode, Query, Trigger } from '../src/types.ts';
+import type { Query, Trigger } from '../src/types.ts';
 
-type StorageChange = (change: { mode: { newValue: Mode; oldValue?: Mode } }, area: 'local') => void;
 type Lookup = { type: 'lookup'; trigger: Trigger; q: Query };
 const bundle = readFileSync(join(import.meta.dirname, '../PointLens-Auto/content.js'), 'utf8');
 
@@ -53,7 +52,6 @@ async function setup() {
 
   const messages: Message[] = [];
   const expires = Date.now() + 900000;
-  let changed: StorageChange = () => assert.fail('missing storage listener');
   const chrome = {
     runtime: {
       async sendMessage(msg: Message) {
@@ -69,18 +67,7 @@ async function setup() {
         return { offer, expires };
       },
     },
-    storage: {
-      onChanged: {
-        addListener(fn: StorageChange) {
-          changed = fn;
-        },
-      },
-      local: {
-        async get() {
-          return { mode: 'click' };
-        },
-      },
-    },
+    storage: { onChanged: { addListener() {} } },
   };
   const context = vm.createContext({
     window,
@@ -99,7 +86,7 @@ async function setup() {
   vm.runInContext(bundle, context, { filename: 'content.js' });
 
   await pause(20);
-  return { document, body, rates, fire, changed, messages, expires };
+  return { document, body, rates, fire, messages, expires };
 }
 
 async function showTooltip(host: HTMLElement) {
@@ -112,9 +99,9 @@ async function showTooltip(host: HTMLElement) {
   return tip;
 }
 
-test('no searches on redraw, click and delayed hover lookups, live award fees', async () => {
-  const { body, rates, fire, changed, messages } = await setup();
-  assert.deepEqual(rates(), ['Check $', 'Check $']);
+test('redraw and hover do not force lookups, a trusted click checks the current row and applies its live fee', async () => {
+  const { body, rates, fire, messages } = await setup();
+  assert.deepEqual(rates(), ['…', '…']);
   body.innerHTML = award(10) + award(11);
   await pause(180);
   const chip = mustFind(body, '.pl-rate');
@@ -133,30 +120,21 @@ test('no searches on redraw, click and delayed hover lookups, live award fees', 
     { ...q },
     { from: 'LGA', to: 'MIA', date: '2027-02-10', cabin: 'economy', stops: 0 },
   );
-  assert.deepEqual(rates(), ['1.15¢*', 'Check $']);
+  assert.deepEqual(rates(), ['1.15¢/pt*', '…']);
 
   const tip = await showTooltip(mustFind(body, 'button'));
-  assert.deepEqual(rates(), ['1.10¢', 'Check $']);
+  assert.deepEqual(rates(), ['1.10¢/pt', '…']);
   const summary = mustFind(tip, '.pl-summary').textContent ?? '';
   assert.match(summary, /\$132/);
   assert.match(summary, /American/);
 
-  changed({ mode: { oldValue: 'click', newValue: 'hover' } }, 'local');
   const second = body.querySelectorAll('button')[1];
   assert.ok(second);
   fire(second, 'pointerenter');
-  await pause(100);
-  fire(second, 'pointerleave');
-  await pause(900);
-  assert.equal(messages.length, 1, 'passing the pointer over a row must not start a search');
-  fire(second, 'pointerenter');
   await pause(1000);
   fire(second, 'pointerleave');
-  assert.equal(messages.length, 2);
-  assert.ok(messages[1] && messages[1].type === 'lookup');
-  assert.equal(messages[1].trigger, 'hover');
-  assert.equal(messages[1].q.date, '2027-02-11');
-  assert.equal(rates()[1], '1.15¢*');
+  assert.equal(messages.length, 1, 'hover only shows the breakdown and never starts a lookup');
+  assert.equal(rates()[1], '…');
 });
 
 test('priced chip, native tooltip and Shift+Enter open only the current comparison', async () => {

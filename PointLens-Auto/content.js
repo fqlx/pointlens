@@ -1,11 +1,6 @@
 // Generated from src/ with npm run build. Edit the TypeScript source.
 "use strict";
 (() => {
-  // src/types.ts
-  function isMode(value) {
-    return value === "click" || value === "hover" || value === "visible" || value === "off";
-  }
-
   // src/core.ts
   var cabins = Object.freeze({
     economy: "Economy",
@@ -125,6 +120,13 @@
   }
 
   // src/content/presentation.ts
+  function loading(checking) {
+    return {
+      label: "…",
+      status: "loading",
+      lines: checking ? ["Checking Google Flights", "Looking for an airline seller in USD"] : ["Queued for Google Flights", "Visible awards are checked one at a time"]
+    };
+  }
   var problems = {
     unknown: "No matching airline seller confirmed.",
     timeout: "No matching fare confirmed in time.",
@@ -135,17 +137,17 @@
     busy: "Another lookup just started. Try again shortly.",
     invalid: "Check the airports and date.",
     failed: "Search unavailable. Check Google Flights site access.",
-    off: "Searches paused in PointLens.",
+    cleared: "Prices cleared.",
     missing: "The Google Flights comparison link is unavailable.",
     expired: "Click Retry for a fresh comparison."
   };
   function displayFor(award, state) {
-    const { entry, mode: mode2, pending: pending2, attempted: attempted2, paused } = state;
+    const { entry, pending: pending2, attempted: attempted2, paused } = state;
     if (entry && "offer" in entry) {
       const { offer } = entry;
       const fee2 = award.details?.fee ?? null;
       const points2 = award.details?.points ?? award.points;
-      const cents = cpp(offer.cash, fee2, points2).toFixed(2) + "¢";
+      const cents = cpp(offer.cash, fee2, points2).toFixed(2) + "¢/pt";
       const feeText = fee2 == null ? "before fees · USD fee unavailable" : `after ${money(fee2)} in award fees`;
       const stops2 = offer.stops === 0 ? "Nonstop" : `${offer.stops} ${offer.stops === 1 ? "stop" : "stops"}`;
       return {
@@ -153,21 +155,14 @@
         status: "priced",
         lines: [
           `${money(offer.cash)} USD · ${offer.seller}`,
-          `${cents}/pt · ${feeText}`,
+          `${cents} · ${feeText}`,
           [offer.time, stops2, offer.fare || cabins[award.q.cabin]].join(" · "),
           award.linkError ? "Could not open Google Flights. Try again." : "Open Google Flights · flight may differ"
         ]
       };
     }
-    if (mode2 === "off") return { label: "Off", status: "empty", lines: [problems.off] };
-    if (pending2) {
-      return {
-        label: "…",
-        status: "loading",
-        lines: ["Checking Google Flights…", "Looking for an airline seller in USD."]
-      };
-    }
-    if (mode2 === "visible" && paused) {
+    if (pending2) return loading(true);
+    if (paused) {
       return { label: "Pause", status: "empty", lines: [problems.blocked] };
     }
     if (entry) {
@@ -177,21 +172,76 @@
         lines: [problems[entry.error] ?? problems.failed, "No price used."]
       };
     }
-    if (mode2 === "visible") {
-      if (attempted2) return { label: "Retry", status: "empty", lines: [problems.expired] };
-      return {
-        label: "¢/pt",
-        status: "ready",
-        lines: ["Queued for Google Flights.", "Visible awards are checked one at a time."]
-      };
+    if (attempted2) return { label: "Retry", status: "empty", lines: [problems.expired] };
+    return loading(false);
+  }
+
+  // src/content/priority.ts
+  function tableView(table) {
+    const sort = table.querySelector('th[aria-sort="ascending"], th[aria-sort="descending"]');
+    const head = table.querySelector("thead") ?? sort;
+    const bottom = head?.getBoundingClientRect().bottom ?? 0;
+    return { sortedBy: sort?.getAttribute("data-col-id"), top: Math.max(0, bottom) };
+  }
+  function comparePriority(a, b) {
+    const manual = a.requested - b.requested;
+    if (manual) return manual;
+    const selected = Number(b.sortedBy === b.record.q.cabin) - Number(a.sortedBy === a.record.q.cabin);
+    if (selected) return selected;
+    if (!a.sortedBy && !b.sortedBy) {
+      const date = a.record.q.date.localeCompare(b.record.q.date);
+      if (date) return date;
+      const points2 = a.record.points - b.record.points;
+      if (points2) return points2;
     }
+    return a.top - b.top || a.left - b.left;
+  }
+
+  // src/content/reload.ts
+  function watchBuild(hasResults, busy) {
+    let checkingUrl;
+    let refreshing = false;
+    let deferredUrl;
+    const ready = () => !document.hidden && document.hasFocus() && !document.activeElement?.matches('input,textarea,select,[contenteditable="true"]') && !document.querySelector('dialog[open],[role="dialog"][aria-modal="true"]');
+    function resume() {
+      if (!deferredUrl || location.href !== deferredUrl || !hasResults() || !ready()) return;
+      deferredUrl = void 0;
+      window.removeEventListener("focus", resume);
+      location.reload();
+    }
+    function refresh(url) {
+      if (refreshing) return;
+      refreshing = true;
+      setTimeout(() => {
+        deferredUrl = url;
+        window.addEventListener("focus", resume);
+        resume();
+      }, 1200);
+    }
+    async function check() {
+      if (refreshing) return resume();
+      if (checkingUrl || !hasResults() || busy() || !ready() || !chrome.runtime?.id) return;
+      const url = location.href;
+      checkingUrl = url;
+      try {
+        const result = await chrome.runtime.sendMessage({
+          type: "checkBuild",
+          id: "9e7e926042268e0498d3d87a35440740ca8cdd5288cb3bdce0e7fe534250ac86"
+        });
+        if (result?.reloading) refresh(url);
+      } catch {
+      } finally {
+        checkingUrl = void 0;
+      }
+    }
+    setInterval(check, 4e3);
     return {
-      label: mode2 === "click" ? "Check $" : "¢/pt",
-      status: "ready",
-      lines: [
-        mode2 === "hover" ? "Hover to compare a cash fare." : "Click Check $ to compare a cash fare.",
-        "One Google Flights tab will open in the background."
-      ]
+      check,
+      onChange(value) {
+        if (typeof value !== "string" || !value.startsWith("9e7e926042268e0498d3d87a35440740ca8cdd5288cb3bdce0e7fe534250ac86:")) return;
+        if (checkingUrl || hasResults()) refresh(checkingUrl ?? location.href);
+      },
+      refreshing: () => refreshing
     };
   }
 
@@ -200,7 +250,8 @@
   var answers = /* @__PURE__ */ new Map();
   var pending = /* @__PURE__ */ new Set();
   var attempted = /* @__PURE__ */ new Set();
-  var mode = "click";
+  var requests = /* @__PURE__ */ new Map();
+  var requestOrder = 0;
   var epoch = 0;
   var probe;
   var active;
@@ -208,12 +259,15 @@
   var queueTimer;
   var scanTimer;
   var hoverTimer;
-  var lookupTimer;
   var leaveTimer;
   var settleUntil = 0;
   var waitUntil = 0;
   var pausedUntil = 0;
   var lastKeyboard = 0;
+  var build = watchBuild(
+    () => records.size > 0,
+    () => pending.size > 0 || pausedUntil > Date.now()
+  );
   function current(record) {
     return record.badge.isConnected && record.chip.isConnected && records.get(record.badge) === record && queryFor(record.badge)?.id === record.id;
   }
@@ -229,24 +283,24 @@
     (entries) => {
       for (const entry of entries) {
         const record = records.get(entry.target);
-        if (record) record.inView = entry.isIntersecting && entry.intersectionRatio > 0;
+        if (record) record.inView = entry.isIntersecting && entry.intersectionRatio >= 0.5;
       }
       schedule();
     },
-    { threshold: [0, 0.01] }
+    { threshold: [0, 0.5] }
   ) : null;
   function canStart() {
-    return mode === "visible" && !document.hidden && document.hasFocus();
+    return !build.refreshing() && !document.hidden && document.hasFocus();
   }
   function schedule(settle = false) {
     if (settle) settleUntil = Date.now() + 400;
     if (!canStart() || queueTimer) return;
     queueTimer = setTimeout(nextVisible, Math.max(70, settleUntil - Date.now()));
   }
-  function position(record) {
+  function position(record, headerBottom = 0) {
     if (viewport && !record.inView || !current(record)) return;
     const rect = record.badge.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= 0 || rect.right <= 0 || rect.top >= innerHeight || rect.left >= innerWidth)
+    if (rect.width <= 0 || rect.height <= 0 || Math.min(rect.bottom, innerHeight) - Math.max(rect.top, headerBottom) < rect.height / 2 || Math.min(rect.right, innerWidth) - Math.max(rect.left, 0) < rect.width / 2)
       return;
     if (record.badge.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false)
       return;
@@ -257,19 +311,38 @@
     if (!canStart()) return;
     if (Date.now() < settleUntil) return schedule();
     const rows = [];
+    const tables = /* @__PURE__ */ new Map();
     for (const record of records.values()) {
+      if (viewport && !record.inView) continue;
       const { badge } = record;
       const wantCash = !attempted.has(record.key) && !cached(record);
       const wantFee = !record.feeChecked && record.details?.fee == null && (badge.hasAttribute("data-grace-area-trigger") || !!badge.closest("button.st-cabin-badge-host"));
       if (!wantCash && !wantFee) continue;
-      const rect = position(record);
-      if (rect) rows.push({ record, top: rect.top, left: rect.left, wantCash, wantFee });
+      const table = badge.closest("table");
+      if (!table) continue;
+      let view = tables.get(table);
+      if (!view) {
+        view = tableView(table);
+        tables.set(table, view);
+      }
+      const rect = position(record, view.top);
+      if (rect)
+        rows.push({
+          record,
+          top: rect.top,
+          left: rect.left,
+          wantCash,
+          wantFee,
+          sortedBy: view.sortedBy,
+          requested: requests.get(record.key) ?? Number.MAX_SAFE_INTEGER
+        });
     }
-    rows.sort((a, b) => a.top - b.top || a.left - b.left);
+    rows.sort(comparePriority);
     const cash = rows.find((item) => item.wantCash);
     if (cash && !pending.size && pausedUntil <= Date.now()) {
-      if (Date.now() >= waitUntil) void lookup(cash.record, "visible");
-      else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
+      if (Date.now() >= waitUntil) {
+        void lookup(cash.record, requests.has(cash.record.key) ? "click" : "visible");
+      } else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
     }
     if (probe || active) return;
     const fee2 = rows.find(
@@ -282,9 +355,20 @@
     }
   }
   async function lookup(record, trigger) {
+    if (build.refreshing()) return;
     const { key: key2, q } = record;
-    if (pending.has(key2) || mode === "off" || document.hidden || !current(record) || priced(record))
-      return;
+    if (pending.has(key2) || document.hidden || !current(record) || priced(record)) return;
+    if (trigger === "click") {
+      if (pausedUntil > Date.now()) return;
+      if (!requests.has(key2)) requests.set(key2, ++requestOrder);
+      attempted.delete(key2);
+      answers.delete(key2);
+      if (pending.size || Date.now() < waitUntil) {
+        repaint();
+        schedule();
+        return;
+      }
+    }
     const generation = epoch;
     pending.add(key2);
     repaint();
@@ -298,18 +382,23 @@
     }
     if (generation !== epoch) return;
     pending.delete(key2);
-    if (result.error === "busy" && mode === "visible") {
+    if (result.error === "busy") {
       waitUntil = Date.now() + (result.waitMs || 1200);
-    } else if (result.error !== "off") {
-      if (trigger === "visible") attempted.add(key2);
+    } else if (result.error !== "cleared") {
+      requests.delete(key2);
+      attempted.add(key2);
       if (result.offer) {
         answers.set(key2, result);
       } else {
         if (result.error === "blocked") pausedUntil = result.until || Date.now() + 9e5;
-        answers.set(key2, { error: result.error, expires: Date.now() + 6e4 });
+        answers.set(key2, {
+          error: result.error,
+          expires: result.error === "blocked" ? pausedUntil : Infinity
+        });
       }
     }
     repaint();
+    if (result.error !== "busy") void build.check();
     schedule();
   }
   function endProbe(completed = false, keepOpen = false) {
@@ -449,15 +538,24 @@
     const row = probe?.record === record ? null : readTooltip(record);
     const display = displayFor(record, {
       entry: cached(record),
-      mode,
       pending: pending.has(key2),
       paused: pausedUntil > Date.now(),
       attempted: attempted.has(key2)
     });
-    if (chip.textContent !== display.label) chip.textContent = display.label;
-    chip.dataset.status = display.status;
+    if (chip.textContent !== display.label) {
+      const split = display.label.indexOf("/pt");
+      if (split < 0) chip.textContent = display.label;
+      else {
+        const unit = document.createElement("span");
+        unit.className = "pl-unit";
+        unit.textContent = display.label.slice(split);
+        chip.replaceChildren(display.label.slice(0, split), unit);
+      }
+    }
+    if (chip.dataset.status !== display.status) chip.dataset.status = display.status;
     const hint = display.status === "priced" ? ". Shift Enter opens Google Flights in a new tab." : ". Shift Enter to check.";
-    chip.setAttribute("aria-label", display.lines.join(". ") + hint);
+    const description = display.lines.map((line) => line.replace(/\.$/, "")).join(". ") + hint;
+    if (chip.getAttribute("aria-label") !== description) chip.setAttribute("aria-label", description);
     if (row) {
       if (!record.tip || record.tip.parentNode !== row.parentNode) {
         record.tip?.remove();
@@ -483,7 +581,6 @@
   }
   function dismiss() {
     clearTimeout(hoverTimer);
-    clearTimeout(lookupTimer);
     clearTimeout(leaveTimer);
     if (active) active.showFloat = false;
     active = void 0;
@@ -498,13 +595,6 @@
     dismiss();
     active = record;
     paint(record);
-    if (mode === "hover") {
-      lookupTimer = setTimeout(() => {
-        if (active === record && document.hasFocus() && mode === "hover" && !cached(record)) {
-          void lookup(record, "hover");
-        }
-      }, 850);
-    }
     hoverTimer = setTimeout(() => {
       if (active === record) {
         record.showFloat = true;
@@ -514,7 +604,6 @@
   }
   function leave(record) {
     if (active !== record) return;
-    clearTimeout(lookupTimer);
     clearTimeout(hoverTimer);
     clearTimeout(leaveTimer);
     const close = () => {
@@ -605,6 +694,7 @@
   }
   var watch = new MutationObserver((changes) => {
     if (changes.every(ownMutation)) return;
+    if (changes.some((change) => change.attributeName === "aria-sort")) schedule(true);
     if (active) paint(active);
     if (!scanTimer) {
       scanTimer = setTimeout(() => {
@@ -640,45 +730,37 @@
   window.addEventListener("focus", () => schedule(true));
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
-    if (changes.mode) {
-      const value = changes.mode.newValue;
-      mode = isMode(value) ? value : "click";
-      endProbe();
-      dismiss();
-    }
-    if (changes.cleared) {
-      endProbe();
-      epoch++;
-      answers.clear();
-      pending.clear();
-      attempted.clear();
-      dismiss();
-      records.forEach((record) => {
-        record.details = null;
-        record.feeChecked = false;
-      });
-    }
+    if (changes.pointLensReload) build.onChange(changes.pointLensReload.newValue);
+    if (!changes.cleared) return;
+    endProbe();
+    epoch++;
+    answers.clear();
+    pending.clear();
+    attempted.clear();
+    requests.clear();
+    dismiss();
+    records.forEach((record) => {
+      record.details = null;
+      record.feeChecked = false;
+    });
     repaint();
     schedule(true);
   });
-  void chrome.storage.local.get("mode").then((settings) => {
-    mode = isMode(settings.mode) ? settings.mode : "click";
-    watch.observe(document.body, {
-      subtree: true,
-      childList: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ["data-col-id", "aria-describedby", "data-state"]
-    });
-    schedule(true);
-    scan();
-    setInterval(() => {
-      if (document.hidden) return;
-      repaint();
-      if (pausedUntil && pausedUntil <= Date.now()) {
-        pausedUntil = 0;
-        schedule();
-      }
-    }, 3e4);
+  watch.observe(document.body, {
+    subtree: true,
+    childList: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["data-col-id", "aria-sort", "aria-describedby", "data-state"]
   });
+  schedule(true);
+  scan();
+  setInterval(() => {
+    if (document.hidden) return;
+    repaint();
+    if (pausedUntil && pausedUntil <= Date.now()) {
+      pausedUntil = 0;
+      schedule();
+    }
+  }, 3e4);
 })();

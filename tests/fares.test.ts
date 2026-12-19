@@ -461,3 +461,124 @@ test('startup waits for a hidden tab, never selects on a focused page, and disti
     if (mode === 'rejected') assert.equal(actions.at(-1)?.error, 'unknown');
   }
 });
+
+const shanghai: Query = { from: 'LGA', to: 'PVG', date: '2027-01-07', cabin: 'business', stops: 1 };
+const connection = { carrier: 'Air Canada', time: '6:00 AM', stops: 1 };
+const tripSummary =
+  'Thu, Jan 7 6:00 AM – 4:25 PM+1 Air Canada 21 hr 25 min LGA–PVG 1 stop 3 hr 43 min YYZ';
+const expandedTrip = [
+  'Departing flight Thu, Jan 7 3,178 kg CO2e -35% emissions',
+  '6:00 AMLaGuardia Airport (LGA) Travel time: 1 hr 42 min 7:42 AMToronto Pearson International Airport (YYZ)',
+  'Air Canada Business Class Airbus A220-300 PassengerAC 701 Extra reclining seat',
+  '3 hr 43 min layoverToronto (YYZ) 11:25 AMToronto Pearson International Airport (YYZ)',
+  'Travel time: 16 hr 4:25 PM+1Shanghai Pudong International Airport (PVG)',
+  'Air Canada Business Class Boeing 787AC 27 Lie flat seat Change flight',
+].join(' ');
+const unnamedBusinessCard =
+  '<div>Book with Air Canada<span>Airline</span> $5,314 <button aria-label="Continue to book with Air Canada airline for 5314 US dollars">Continue</button> View options</div>';
+const shanghaiBooking = (card = unnamedBusinessCard) =>
+  page(
+    '<p>One wayBusiness Class 1 passenger $5,314 Lowest total price Selected flights Track prices</p>' +
+      '<div id="trip">' +
+      tripSummary +
+      '</div>' +
+      '<button id="details" aria-expanded="false" aria-label="Flight details. Departing flight on Thursday, January 7. Leaves LaGuardia Airport at 6:00 AM on Thursday, January 7 and arrives at Shanghai Pudong International Airport at 4:25 PM on Friday, January 8."></button>' +
+      '<p>Book with points Business First Booking options</p>' +
+      card +
+      '<div>Book with Booking.comTravel agency<button aria-label="Continue to book with Booking.com for 4000 US dollars">Continue</button></div>',
+  );
+
+test('Seoul prices Delta One separately from Premium Select, agencies and downgrade buttons', () => {
+  const seoul = { ...shanghai, to: 'ICN' };
+  const delta = { ...connection, carrier: 'Delta' };
+  const doc = page(
+    '<p>One wayBusiness Class 1 passenger $3,207 Lowest total price Selected flights Track prices Thu, Jan 7 6:00 AM – 3:30 PM+1 DeltaKorean Air 19 hr 30 min LGA–ICN 1 stop 55 min ATL Booking options</p>' +
+      '<div>Book with DeltaAirline' +
+      '<div>Delta Premium Select Extra $1,732 Not included: Business<button aria-label="Continue to book with Delta, Delta Premium Select Extra for 1732 US dollars">Continue anyway</button></div>' +
+      '<div>Delta One Classic $3,373<button aria-label="Continue to book with Delta, Delta One Classic for 3373 US dollars">Continue</button></div>' +
+      '<div>Delta One Extra $3,823<button aria-label="Continue to book with Delta, Delta One Extra for 3823 US dollars">Continue</button></div></div>' +
+      airlineCard('Korean Air', 'Business', 1999) +
+      airlineCard('Delta', 'Delta Premium Select', 1500) +
+      airlineCard('Delta', 'Delta One Classic', 2400).replace('>Continue<', '>Continue anyway<') +
+      '<div>Book with FlightHubTravel agency<button aria-label="Continue to book with FlightHub for 3207 US dollars">Continue</button></div>',
+  );
+  assert.deepEqual(
+    F.directOffers(doc, seoul, delta).map((o) => o.cash),
+    [3373, 3823],
+  );
+  const summary = element(doc, 'p');
+  summary.textContent = summary.innerText.replace('Business Class', 'Economy');
+  assert.deepEqual(F.directOffers(doc, { ...seoul, cabin: 'economy' }, delta), []);
+});
+
+test('Shanghai requires the exact single airline offer and full business itinerary before accepting the price', () => {
+  const doc = shanghaiBooking();
+  assert.deepEqual(F.directOffers(doc, shanghai, connection), []);
+  for (const card of [
+    unnamedBusinessCard.repeat(2),
+    unnamedBusinessCard.replace('$5,314', '$5,410'),
+    unnamedBusinessCard.replace('Airline', 'Travel agency'),
+    unnamedBusinessCard.replace('>Continue<', '>Continue anyway<'),
+  ]) {
+    assert.equal(F.detailsCheck(shanghaiBooking(card), shanghai, connection), undefined);
+  }
+  assert.equal(F.detailsCheck(doc, { ...shanghai, to: 'ICN' }, connection), undefined);
+  const check = F.detailsCheck(doc, shanghai, connection);
+  assert.ok(check);
+  check.button.setAttribute('aria-expanded', 'true');
+  const trip = element(doc, '#trip');
+  for (const invalid of [
+    expandedTrip.replace('Business Class', 'Economy'),
+    expandedTrip.replace('Business Class', ''),
+    expandedTrip.replace('(YYZ)', '(YUL)'),
+    expandedTrip.replace('(PVG)', '(ICN)'),
+    expandedTrip.replace('Jan 7', 'Jan 8'),
+    expandedTrip.replace('6:00 AM', '8:00 AM'),
+  ]) {
+    trip.textContent = invalid;
+    assert.equal(F.expandedBusiness(doc, shanghai, connection, check), undefined);
+  }
+  trip.textContent = expandedTrip;
+  assert.equal(F.expandedBusiness(doc, shanghai, connection, check)?.cash, 5314);
+  const card = element(doc, 'button[aria-label^="Continue to book with Air Canada"]').parentElement;
+  assert.ok(card);
+  card.innerHTML = card.innerHTML.replace('5314', '5100').replace('5,314', '5,100');
+  setRendered(
+    element(card.ownerDocument, 'button[aria-label^="Continue to book with Air Canada"]'),
+  );
+  assert.equal(F.expandedBusiness(doc, shanghai, connection, check), undefined);
+});
+
+test('the comparison opens only the itinerary details once for an unnamed business fare', async () => {
+  const doc = list();
+  setCabin(doc, 'Business');
+  element(doc, '[aria-label^="Where from"]').setAttribute('aria-label', 'Where from? New York LGA');
+  element(doc, '[aria-label^="Where to"]').setAttribute('aria-label', 'Where to? Shanghai PVG');
+  const result = element(doc, '[role="link"]');
+  result.setAttribute(
+    'aria-label',
+    'From 5314 US dollars. 1 stop flight with Air Canada. Leaves LaGuardia Airport at 6:00 AM on Thursday, January 7 and arrives at Shanghai Pudong International Airport at 4:25 PM on Friday, January 8. Total duration 21 hr 25 min. Select flight',
+  );
+  const clicks: string[] = [];
+  doc.addEventListener('click', (event) => {
+    const target = event.target as Element;
+    if (target.tagName === 'BUTTON') clicks.push(target.id);
+  });
+  result.onclick = () => {
+    doc.body.innerHTML = shanghaiBooking().body.innerHTML;
+    const button = element(doc, '#details');
+    button.onclick = () => {
+      button.setAttribute('aria-expanded', 'true');
+      element(doc, '#trip').textContent = expandedTrip;
+    };
+  };
+  const messages = await runLookup(doc, shanghai);
+  assert.deepEqual(clicks, ['details']);
+  assert.deepEqual(structuredClone(messages.at(-1)?.offer), {
+    seller: 'Air Canada',
+    fare: 'Business Class',
+    cash: 5314,
+    time: '6:00 AM',
+    stops: 1,
+  });
+});

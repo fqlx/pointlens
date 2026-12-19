@@ -23,6 +23,7 @@ interface StorageArea {
 }
 type Acknowledgement = { ok?: boolean; error?: string };
 interface Messages {
+  (m: { type: 'checkBuild'; id: string }): Promise<{ reloading: boolean } | null>;
   (m: { type: 'lookup'; trigger: Trigger; q: Query }): Promise<LookupResult>;
   (m: { type: 'identify' }): Promise<SearchJob | null>;
   (m: { type: 'clear' }): Promise<{ ok?: boolean }>;
@@ -42,10 +43,13 @@ interface Messages {
   }): Promise<Acknowledgement | null>;
 }
 declare global {
+  const __POINTLENS_BUILD_ID__: string;
   const chrome: {
     runtime: {
       id: string;
       getURL(path: string): string;
+      getManifest(): { version: string; update_url?: string };
+      reload(): void;
       sendMessage: Messages;
       onMessage: EventSource<[unknown, Sender, (response: unknown) => void]>;
     };
