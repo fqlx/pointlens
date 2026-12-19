@@ -1,5 +1,5 @@
 // Minimal MV3 surface for this extension. Keep the request payloads explicit.
-import type { Query, Choice, SearchJob, Trigger, Offer, LookupResult } from './types.ts';
+import type { Query, Choice, SearchJob, Trigger, Offer, Quote, LookupResult } from './types.ts';
 export interface BrowserTab {
   id?: number;
   active: boolean;
@@ -23,6 +23,7 @@ interface StorageArea {
 }
 type Acknowledgement = { ok?: boolean; error?: string };
 interface Messages {
+  (m: { type: 'cached'; queries: Query[] }): Promise<{ quotes: Record<string, Quote> } | null>;
   (m: { type: 'checkBuild'; id: string }): Promise<{ reloading: boolean } | null>;
   (m: { type: 'lookup'; trigger: Trigger; q: Query }): Promise<LookupResult>;
   (m: { type: 'identify' }): Promise<SearchJob | null>;
@@ -43,6 +44,7 @@ interface Messages {
   }): Promise<Acknowledgement | null>;
 }
 declare global {
+  const __POINTLENS_DEV__: boolean;
   const __POINTLENS_BUILD_ID__: string;
   const chrome: {
     runtime: {

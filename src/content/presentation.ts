@@ -6,19 +6,8 @@ export type CachedResult = Quote | { error: LookupError; expires: number };
 
 export interface BadgeDisplay {
   label: string;
-  status: 'priced' | 'empty' | 'loading';
+  status: 'priced' | 'empty' | 'loading' | 'queued' | 'next';
   lines: [string, ...string[]];
-}
-
-// Keep the same badge while a fare waits and while its tab is working.
-function loading(checking: boolean): BadgeDisplay {
-  return {
-    label: '…',
-    status: 'loading',
-    lines: checking
-      ? ['Checking Google Flights', 'Looking for an airline seller in USD']
-      : ['Queued for Google Flights', 'Visible awards are checked one at a time'],
-  };
 }
 
 const problems: Record<LookupError, string> = {
@@ -39,6 +28,7 @@ const problems: Record<LookupError, string> = {
 interface DisplayState {
   entry: CachedResult | undefined;
   pending: boolean;
+  next: boolean;
   paused: boolean;
   attempted: boolean;
 }
@@ -70,7 +60,12 @@ export function displayFor(
       ],
     };
   }
-  if (pending) return loading(true);
+  if (pending)
+    return {
+      label: '…',
+      status: 'loading',
+      lines: ['Checking Google Flights', 'Looking for an airline seller in USD'],
+    };
   if (paused) {
     return { label: 'Pause', status: 'empty', lines: [problems.blocked] };
   }
@@ -82,5 +77,15 @@ export function displayFor(
     };
   }
   if (attempted) return { label: 'Retry', status: 'empty', lines: [problems.expired] };
-  return loading(false);
+  if (state.next)
+    return {
+      label: 'Next',
+      status: 'next',
+      lines: ['Next in line', 'Finishing the current fare first'],
+    };
+  return {
+    label: '',
+    status: 'queued',
+    lines: ['Queued for Google Flights', 'Click Check to move this fare up'],
+  };
 }

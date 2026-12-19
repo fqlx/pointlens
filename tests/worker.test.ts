@@ -10,9 +10,10 @@ import { parseHTML } from 'linkedom';
 import type { Query, Offer } from '../src/types.ts';
 
 const extension = join(import.meta.dirname, '../PointLens-Auto');
-const read = (name: string) => readFileSync(join(extension, name), 'utf8');
-function run(ctx: Context, file: 'worker.js' | 'content.js' | 'flights.js') {
-  runInContext(read(file), ctx, { filename: file });
+const development = join(import.meta.dirname, '../PointLens-Dev');
+const read = (name: string, directory = extension) => readFileSync(join(directory, name), 'utf8');
+function run(ctx: Context, file: 'worker.js' | 'content.js' | 'flights.js', directory = extension) {
+  runInContext(read(file, directory), ctx, { filename: file });
 }
 
 const seats = { id: 'ext', url: 'https://seats.aero/search', frameId: 0, tab: { id: 12 } };
@@ -80,10 +81,12 @@ function event<Args extends unknown[], Result = void | Promise<void>>() {
     },
   };
 }
-function setup() {
+function setup(directory = extension, now = Date.now) {
   const session: Record<string, unknown> = {};
   const local: Record<string, unknown> = {};
   const build = { reads: 0, reloads: 0, id: '', update_url: '' };
+  const access = { reads: 0, writes: 0 };
+  const deadline = { alarm: 0, timer: 0 };
   const s: MockState = { created: [], removed: [], session, activeId: 12 };
   const onMessage = event<[unknown, Sender, (value: unknown) => void], boolean>();
   const onActivated = event<[{ tabId: number }]>();
@@ -104,10 +107,19 @@ function setup() {
       },
       session: {
         async set(values: Record<string, unknown>) {
+          access.writes++;
           Object.assign(session, values);
         },
-        async get() {
-          return { ...session };
+        async get(keys: string | string[] | null) {
+          access.reads++;
+          return keys === null
+            ? { ...session }
+            : Object.fromEntries(
+                [keys]
+                  .flat()
+                  .filter((k) => k in session)
+                  .map((k) => [k, session[k]]),
+              );
         },
         async remove(keys: string | string[]) {
           for (const k of [keys].flat()) delete session[k];
@@ -139,12 +151,24 @@ function setup() {
       onActivated,
       onRemoved,
     },
-    alarms: { create() {}, clear: async () => {}, onAlarm },
+    alarms: {
+      create(name: string, options: { when: number }) {
+        assert.equal(name, 'lookup-timeout');
+        deadline.alarm = options.when;
+      },
+      clear: async () => {},
+      onAlarm,
+    },
   };
   run(
     createContext({
       URL,
       chrome,
+      Date: class extends Date {
+        static override now() {
+          return now();
+        }
+      },
       crypto: webcrypto,
       AbortSignal,
       async fetch(url: string, options: RequestInit) {
@@ -157,10 +181,12 @@ function setup() {
       },
       setTimeout(callback: () => void, ms: number) {
         if (ms === 200) callback();
+        else deadline.timer = now() + ms;
       },
       clearTimeout() {},
     }),
     'worker.js',
+    directory,
   );
   function call(data: unknown, from: Sender = google) {
     return new Promise<unknown>((resolve) => {
@@ -182,6 +208,8 @@ function setup() {
   }
   return Object.assign(s, {
     build,
+    access,
+    deadline,
     local,
     call,
     start,
@@ -302,6 +330,27 @@ test('reject unauthorized triggers and pause on a challenge', async () => {
   assert.equal((await s.start()).error, 'blocked');
   assert.equal(s.created.length, 1);
 });
+test('automatic checks have a shorter deadline than explicit checks and both use matching alarms', async () => {
+  for (const [trigger, budget, reason] of [
+    ['visible', 15_000, 'blocked'],
+    ['click', 26_000, 'timeout'],
+  ] as const) {
+    let time = 1_000_000;
+    const s = setup(extension, () => time);
+    const lookup = s.start(trigger);
+    const job = await s.job();
+    assert.equal(job.until, time + budget);
+    assert.equal(s.deadline.alarm, job.until);
+    assert.equal(s.deadline.timer, job.until);
+    time += budget - 1;
+    await s.alarm({ name: 'lookup-timeout' });
+    assert.ok(s.session.job);
+    time++;
+    await s.alarm({ name: 'lookup-timeout' });
+    assert.equal((await lookup).error, reason);
+    assert.equal(s.session.pause, trigger === 'visible' ? time + 900_000 : undefined);
+  }
+});
 test('timeout and a closed tab both finish the pending request', async () => {
   for (const close of [false, true]) {
     const s = setup(),
@@ -316,7 +365,7 @@ test('timeout and a closed tab both finish the pending request', async () => {
     assert.deepEqual(s.removed, close ? [] : [45]);
   }
 });
-test('no host-wide permissions or external requests, only the local build marker', () => {
+test('no host-wide permissions, requests or reload code in the public extension', () => {
   const m: Manifest = JSON.parse(read('manifest.json'));
   assert.deepEqual(m.permissions.sort(), ['alarms', 'storage']);
   assert.equal(m.host_permissions, undefined);
@@ -335,15 +384,17 @@ test('no host-wide permissions or external requests, only the local build marker
     m.background.service_worker,
     'popup.js',
   ]);
+  const requests = /fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon/i;
   for (const file of scripts) {
     const js = read(file);
-    const allowed = 'fetch(chrome.runtime.getURL("build.json"),';
-    const canReadMarker = file === m.background.service_worker || file === 'popup.js';
-    if (canReadMarker) assert.ok(js.includes(allowed));
-    assert.doesNotMatch(
-      canReadMarker ? js.replace(allowed, '') : js,
-      /fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon/i,
-    );
+    assert.doesNotMatch(js, requests);
+    assert.doesNotMatch(js, /checkBuild|pointLensReload|build\.json|\.reload\s*\(/);
+
+    const dev = read(file, development);
+    const marker = 'fetch(chrome.runtime.getURL("build.json"),';
+    const worker = file === m.background.service_worker;
+    if (worker) assert.ok(dev.includes(marker));
+    assert.doesNotMatch(worker ? dev.replace(marker, '') : dev, requests);
   }
   for (const file of [
     m.background.service_worker,
@@ -441,6 +492,120 @@ async function priced(
   await s.call({ type: 'result', token: job.token, offer, page: resultPage });
   return await pending;
 }
+const haneda: Query = { ...q, from: 'LGA', to: 'HND', cabin: 'business', stops: 1 };
+const hanedaKey = 'LGA/HND/2027-01-07/business/';
+const connection: Offer = {
+  cash: 3475,
+  seller: 'Air Canada',
+  stops: 1,
+  time: '7:55 PM',
+  fare: 'Business Class Standard',
+};
+const booking = pageBase + 'booking?tfs=haneda';
+
+test('a wider stop limit can supply an eligible quote, original link and expiry without another search', async () => {
+  const s = setup();
+  const pending = s.start('visible', { ...haneda, stops: 2 });
+  const job = await s.job();
+  await s.call({
+    type: 'select',
+    token: job.token,
+    choice: { ...connection, carrier: connection.seller },
+  });
+  await s.call({ type: 'result', token: job.token, offer: connection, page: booking });
+  const source = await pending;
+  const before = s.access.reads;
+  const quote = await s.start('visible', haneda);
+  assert.equal(s.access.reads - before, 1);
+  assert.deepEqual(structuredClone(quote), { offer: connection, expires: source.expires });
+  assert.equal(s.created.length, 1);
+  const open = { type: 'openComparison', q: haneda, expires: source.expires };
+  assert.equal(record(await s.call(open, owner)).ok, true);
+  assert.ok(s.tab(1).url.startsWith(booking + '&'));
+});
+
+test('cache-only batches validate the entire request before reading session data', async () => {
+  const s = setup();
+  const msg = { type: 'cached', queries: [haneda] };
+  for (const sender of [
+    google,
+    seats,
+    { ...owner, tab: { active: true } },
+    { ...owner, tab: { id: 12, active: false } },
+  ]) {
+    assert.equal(await s.call(msg, sender as Sender), null);
+  }
+  for (const queries of [
+    undefined,
+    {},
+    [haneda, null],
+    [haneda, { ...haneda, stops: 6 }],
+    Array(65).fill(haneda),
+  ]) {
+    assert.equal(await s.call({ ...msg, queries }, owner), null);
+  }
+  assert.deepEqual(s.access, { reads: 0, writes: 0 });
+  const result = await s.call({ ...msg, queries: Array(64).fill(haneda) }, owner);
+  assert.deepEqual(structuredClone(result), { quotes: {} });
+  assert.deepEqual(s.access, { reads: 1, writes: 0 });
+  assert.equal(s.created.length, 0);
+});
+
+test('a cache batch excludes misses, expired quotes and incompatible stops, and keeps itinerary URLs private', async () => {
+  const s = setup();
+  const expires = Date.now() + 60_000;
+  const source = { offer: connection, expires, link: booking };
+  const key = 'price:' + hanedaKey;
+  s.session[key + '2'] = source;
+  s.session[key + '1'] = { ...source, expires: 1 };
+  s.session[key + '4'] = { ...source, expires: 1 };
+  s.session.job = { token: 'busy' };
+  const queries = [
+    haneda,
+    { ...haneda, stops: 2 },
+    { ...haneda, stops: 0 },
+    { ...haneda, stops: 3 },
+    { ...haneda, stops: 4 },
+    { ...haneda, from: 'JFK' },
+    { ...haneda, to: 'NRT' },
+    { ...haneda, cabin: 'economy' },
+    { ...haneda, date: '2027-01-08' },
+  ];
+  const result = await s.call({ type: 'cached', queries }, owner);
+  const expected = { offer: connection, expires };
+  assert.deepEqual(structuredClone(result), {
+    quotes: { [hanedaKey + '1']: expected, [hanedaKey + '2']: expected },
+  });
+  assert.deepEqual(s.access, { reads: 1, writes: 1 });
+  assert.deepEqual(s.session.job, { token: 'busy' });
+  assert.equal(s.created.length, 0);
+  assert.equal(s.removed.length, 0);
+  assert.equal(record(s.session[key + '1']).link, booking);
+});
+
+test('exact fresh quotes win, invalid wider selections miss and nonstop stays independent', async () => {
+  const s = setup();
+  const key = 'price:' + hanedaKey;
+  const expires = Date.now() + 60_000;
+  const exact = { offer: connection, expires };
+  s.session[key + '1'] = exact;
+  s.session[key + '2'] = {
+    offer: { ...connection, cash: 3900, stops: 0 },
+    expires: expires + 1000,
+  };
+  assert.deepEqual(structuredClone(await s.start('visible', haneda)), exact);
+  assert.equal(s.access.writes, 0);
+  s.session.lastOpen = Date.now();
+  assert.equal((await s.start('visible', { ...haneda, stops: 0 })).error, 'busy');
+  assert.equal((await s.start('visible', { ...haneda, stops: 3 })).error, 'busy');
+  delete s.session[key + '1'];
+  s.session[key + '2'] = { offer: { ...connection, stops: 2 }, expires };
+  s.session[key + '3'] = { offer: connection, expires: 1 };
+  assert.equal((await s.start('visible', haneda)).error, 'busy');
+  assert.equal(s.access.writes, 0);
+  assert.equal(s.created.length, 0);
+});
+
 test('the click opens the stored itinerary in its own active tab without running another search', async () => {
   const s = setup(),
     premium: Query = { ...q, cabin: 'premium' };
@@ -667,12 +832,21 @@ test(
   },
 );
 
-const packagedBuild: { id: string } = JSON.parse(read('build.json'));
+const packagedBuild: { id: string } = JSON.parse(read('build.json', development));
 const check = { type: 'checkBuild', id: packagedBuild.id };
 const nextId = 'a'.repeat(64);
 
-test('only a focused Seats page can check a completed local build', async () => {
+test('the public worker ignores development checks without reading files or restarting', async () => {
   const s = setup();
+  s.build.id = nextId;
+  assert.equal(await s.call(check, owner), null);
+  assert.equal(s.build.reads, 0);
+  assert.equal(s.build.reloads, 0);
+  assert.deepEqual(s.local, {});
+});
+
+test('only a focused Seats page can check a completed local build', async () => {
+  const s = setup(development);
   for (const other of [google, seats, { ...owner, id: 'another' }, { ...owner, frameId: 2 }]) {
     assert.ok(!(await s.call(check, other)));
   }
@@ -691,7 +865,7 @@ test('only a focused Seats page can check a completed local build', async () => 
 });
 
 test('reload once after the comparison ends and block new tabs during restart', async () => {
-  const s = setup();
+  const s = setup(development);
   s.build.id = nextId;
   const lookup = s.start();
   const job = await s.job();
@@ -705,7 +879,7 @@ test('reload once after the comparison ends and block new tabs during restart', 
   assert.equal(s.local.pointLensReload, packagedBuild.id + ':' + nextId);
   assert.equal((await s.start()).error, 'busy');
   assert.equal(s.created.length, 1);
-  const restarted = setup();
+  const restarted = setup(development);
   Object.assign(restarted.local, s.local);
   restarted.build.id = nextId;
   assert.equal(record(await restarted.call(check, owner)).reloading, false);
@@ -713,7 +887,7 @@ test('reload once after the comparison ends and block new tabs during restart', 
 });
 
 test('a fresh worker detects an old page and respects the verification pause', async () => {
-  const s = setup();
+  const s = setup(development);
   s.build.id = packagedBuild.id;
   const oldPage = { ...check, id: nextId };
   s.session.pause = Date.now() + 10000;
@@ -724,7 +898,7 @@ test('a fresh worker detects an old page and respects the verification pause', a
 });
 
 test('a confirmed update clears the previous transition lock exactly once', async () => {
-  const s = setup();
+  const s = setup(development);
   s.build.id = packagedBuild.id;
   s.local.pointLensReload = nextId + ':' + packagedBuild.id;
   assert.equal(record(await s.call(check, owner)).reloading, false);

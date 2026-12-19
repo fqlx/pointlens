@@ -19,9 +19,23 @@ const row = (day: number, program = 'American', points = '11.5k') => `<tr data-d
     <span>Direct</span><span>${points}</span></div></button></td>
 </tr>`;
 
+function clickRate(doc: Document, index: number) {
+  const chip = doc.querySelectorAll<HTMLElement>('.pl-rate')[index];
+  assert.ok(chip && doc.defaultView);
+  const event = new doc.defaultView.Event('click', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'isTrusted', { value: true });
+  chip.dispatchEvent(event);
+}
+
+async function until(check: () => boolean) {
+  const deadline = Date.now() + 3000;
+  while (!check() && Date.now() < deadline) await pause(20);
+  assert.ok(check(), 'Expected a change in the visible queue');
+}
+
 async function setup(
   t: TestContext,
-  intercept?: (query: Query, doc: Document) => LookupResult | undefined,
+  intercept?: (query: Query, doc: Document) => LookupResult | Promise<LookupResult> | undefined,
 ) {
   const { window, document } = parseHTML(
     '<html><body><table><tbody></tbody></table></body></html>',
@@ -97,7 +111,9 @@ async function setup(
     peak = 0;
   const chrome = {
     runtime: {
-      async sendMessage({ type, trigger, q }: Lookup) {
+      async sendMessage(message: Lookup | { type: 'cached'; queries: Query[] }) {
+        if (message.type === 'cached') return { quotes: {} };
+        const { type, trigger, q } = message;
         const result = intercept?.(q, document);
         if (result) return result;
         calls.push([type, trigger, q.date]);
@@ -165,8 +181,7 @@ test('tab switch during dispatch keeps all programs queued and resumes once on r
     doc.dispatchEvent(new doc.defaultView.Event('visibilitychange'));
     return { error: 'busy', waitMs: 400 };
   });
-  const deadline = Date.now() + 3000;
-  while (!document.hidden && Date.now() < deadline) await pause(20);
+  await until(() => document.hidden);
   await pause(550);
   assert.deepEqual(requests, ['2027-02-10'], 'do not retry while the Seats tab is inactive');
   assert.ok(!rates().includes('Retry'), 'an unstarted search is not a failed fare');
@@ -179,12 +194,66 @@ test('tab switch during dispatch keeps all programs queued and resumes once on r
   assert.deepEqual(rates().slice(0, 3), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*']);
 });
 
+test('after tab takeover the queue resumes on refocus and one retry prices both programs', async (t) => {
+  let cancelled = false;
+  const { window, document, rates, calls, expectLookups } = await setup(t, (_q, doc) => {
+    if (cancelled) return;
+    cancelled = true;
+    Object.assign(doc, { hidden: true });
+    doc.hasFocus = () => false;
+    assert.ok(doc.defaultView);
+    doc.dispatchEvent(new doc.defaultView.Event('visibilitychange'));
+    return { error: 'cancelled' };
+  });
+  await until(() => rates()[0] === 'Retry');
+  assert.deepEqual(rates(), ['Retry', 'Retry', '', '']);
+  assert.match(
+    document.querySelector('.pl-rate')?.getAttribute('aria-label') ?? '',
+    /became active/,
+  );
+
+  Object.assign(document, { hidden: false });
+  document.hasFocus = () => true;
+  document.dispatchEvent(new window.Event('visibilitychange'));
+  window.dispatchEvent(new window.Event('focus'));
+  await expectLookups([11]);
+  assert.deepEqual(rates(), ['Retry', 'Retry', '1.15¢/pt*', '']);
+
+  clickRate(document, 1);
+  await until(() => rates()[0] === '1.15¢/pt*');
+  assert.deepEqual(calls, [
+    ['lookup', 'visible', '2027-02-11'],
+    ['lookup', 'click', '2027-02-10'],
+  ]);
+  assert.deepEqual(rates(), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*', '']);
+});
+
+test('a requested fare says Next until the current comparison finishes', async (t) => {
+  let release!: (result: LookupResult) => void;
+  const pending = new Promise<LookupResult>((resolve) => {
+    release = resolve;
+  });
+  const { document, rates, calls } = await setup(t, (q) =>
+    q.date.endsWith('-10') ? pending : undefined,
+  );
+  await until(() => rates().includes('…'));
+  clickRate(document, 2);
+  await until(() => rates()[2] === 'Next');
+  assert.equal(document.querySelectorAll('.pl-rate[data-status="next"]').length, 1);
+  assert.equal(rates().filter((rate) => rate === '…').length, 1);
+  assert.equal(calls.length, 0, 'wait for the active comparison to finish');
+  release({ error: 'timeout' });
+  await until(() => rates()[2] === '1.15¢/pt*');
+  assert.deepEqual(calls, [['lookup', 'click', '2027-02-11']]);
+  assert.deepEqual(rates(), ['Retry', 'Retry', '1.15¢/pt*', '']);
+});
+
 test('prices load on initial intersection, share quotes, and follow new visible rows', async (t) => {
   const { window, document, body, visible, scroll, expectLookups, rates, calls, changed } =
     await setup(t);
   await expectLookups([10, 11]);
   assert.deepEqual(rates().slice(0, 3), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*']);
-  assert.equal(rates()[3], '…');
+  assert.equal(rates()[3], '');
 
   visible.delete('10');
   visible.add('12');
@@ -210,12 +279,12 @@ test('prices load on initial intersection, share quotes, and follow new visible 
   assert.equal(rates()[4], '1.15¢/pt*');
 
   changed({ cleared: { newValue: Date.now() } }, 'local');
-  assert.deepEqual(rates(), Array(5).fill('…'));
+  assert.deepEqual(rates(), Array(5).fill(''));
   await expectLookups([10, 11, 11, 12, 12, 13, 13]);
-  assert.deepEqual(rates(), ['…', '…', '1.15¢/pt*', '1.15¢/pt*', '1.15¢/pt*']);
+  assert.deepEqual(rates(), ['', '', '1.15¢/pt*', '1.15¢/pt*', '1.15¢/pt*']);
 });
 
-test('queued and active awards share the ellipsis until each comparison finishes', async (t) => {
+test('only the active award shows dots, including when two programs share a lookup', async (t) => {
   const snapshots: { text: string | null; state: string | undefined; hint: string | null }[][] = [];
   const { rates, expectLookups } = await setup(t, (_q, doc) => {
     snapshots.push(
@@ -227,18 +296,25 @@ test('queued and active awards share the ellipsis until each comparison finishes
     );
     return undefined;
   });
-  assert.deepEqual(rates(), Array(4).fill('…'));
+  assert.deepEqual(rates(), Array(4).fill(''));
   await expectLookups([10, 11]);
   const [first, second] = snapshots;
   assert.ok(first && second);
-  assert.ok(first.every((chip) => chip.text === '…' && chip.state === 'loading'));
-  assert.match(first[0]?.hint ?? '', /Checking Google Flights/);
+  for (const chips of [first, second]) {
+    const active = chips.filter((chip) => chip.state === 'loading');
+    assert.equal(active.length, 1);
+    assert.equal(active[0]?.text, '…');
+    assert.match(active[0]?.hint ?? '', /Checking Google Flights/);
+    assert.equal(chips.filter((chip) => chip.text === '…').length, 1);
+  }
+  assert.equal(first.slice(0, 2).filter((chip) => chip.text === '…').length, 1);
+  assert.equal(first.filter((chip) => chip.state === 'queued' && chip.text === '').length, 3);
   assert.match(first[2]?.hint ?? '', /Queued for Google Flights/);
   assert.deepEqual(
     second.map((chip) => chip.text),
-    ['1.15¢/pt*', '1.32¢/pt*', '…', '…'],
+    ['1.15¢/pt*', '1.32¢/pt*', '…', ''],
   );
-  assert.deepEqual(rates(), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*', '…']);
+  assert.deepEqual(rates(), ['1.15¢/pt*', '1.32¢/pt*', '1.15¢/pt*', '']);
 });
 
 test('failed and paused checks stop showing loading dots', async (t) => {
@@ -247,9 +323,8 @@ test('failed and paused checks stop showing loading dots', async (t) => {
     states.push(Array.from(doc.querySelectorAll('.pl-rate'), (chip) => chip.textContent));
     return q.date.endsWith('-10') ? { error: 'timeout' } : { error: 'blocked' };
   });
-  const deadline = Date.now() + 3000;
   // A verification pause supersedes any pending checks.
-  while (!rates().includes('Pause') && Date.now() < deadline) await pause(25);
-  assert.deepEqual(states[1], ['Retry', 'Retry', '…', '…']);
+  await until(() => rates().includes('Pause'));
+  assert.deepEqual(states[1], ['Retry', 'Retry', '…', '']);
   assert.deepEqual(rates(), Array(4).fill('Pause'));
 });

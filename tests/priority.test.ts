@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
+import { key } from '../src/core.ts';
 import type { Query } from '../src/types.ts';
 
 const bundle = readFileSync(join(import.meta.dirname, '../PointLens-Auto/content.js'), 'utf8');
@@ -22,7 +23,7 @@ function row(to: string, economy: number, business?: number, day = 7, program = 
   </tr>`;
 }
 
-function setup(t: TestContext, rows: string, sort = 'business', holdFirst = false) {
+function setup(t: TestContext, rows: string, sort = 'business', holdFirst = false, cachedTo = '') {
   const { window, document } = parseHTML(`<html><body><table>
     <thead><tr><th data-col-id="economy">Economy</th><th data-col-id="business">Business</th></tr></thead>
     <tbody>${rows}</tbody></table></body></html>`);
@@ -66,6 +67,7 @@ function setup(t: TestContext, rows: string, sort = 'business', holdFirst = fals
     };
   }
   const calls: string[] = [];
+  const cacheReads: string[][] = [];
   let release = () => {};
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -73,7 +75,28 @@ function setup(t: TestContext, rows: string, sort = 'business', holdFirst = fals
   t.after(() => release());
   const chrome = {
     runtime: {
-      async sendMessage({ type, q }: { type: string; q: Query }) {
+      async sendMessage({ type, q, queries }: { type: string; q: Query; queries: Query[] }) {
+        if (type === 'cached') {
+          cacheReads.push(Array.from(queries, (item) => item.to + '/' + item.cabin));
+          const hits = queries.filter((item) => item.to === cachedTo);
+          return {
+            quotes: Object.fromEntries(
+              hits.map((item) => [
+                key(item),
+                {
+                  offer: {
+                    cash: 900,
+                    seller: 'American',
+                    fare: item.cabin,
+                    time: '6:00 AM',
+                    stops: 1,
+                  },
+                  expires: Date.now() + 900000,
+                },
+              ]),
+            ),
+          };
+        }
         if (type !== 'lookup') return null;
         calls.push(q.to + '/' + q.cabin);
         if (holdFirst && calls.length === 1) await gate;
@@ -120,17 +143,16 @@ function setup(t: TestContext, rows: string, sort = 'business', holdFirst = fals
     while (calls.length < count && Date.now() < deadline) await pause(20);
     assert.equal(calls.length, count, calls.join(', '));
   }
-  return { body, sortBy, calls, until, release };
+  return { body, sortBy, calls, until, release, cacheReads };
 }
 
-test('the sorted cabin loads top to bottom and shares a cash lookup across programs', async (t) => {
+test('each row finishes before the next, with the sorted cabin first and shared fares deduplicated', async (t) => {
   const { calls, until, body } = setup(
     t,
     row('ICN', 35, 153) + row('HND', 35, 188.5) + row('ICN', 73.8, 310.1, 7, 'SkyMiles'),
   );
   await until(4);
-  assert.deepEqual(calls.slice(0, 2), ['ICN/business', 'HND/business']);
-  assert.deepEqual(calls.slice(2).sort(), ['HND/economy', 'ICN/economy']);
+  assert.deepEqual(calls, ['ICN/business', 'ICN/economy', 'HND/business', 'HND/economy']);
   assert.equal(body.querySelectorAll('.pl-rate[data-status="priced"]').length, 6);
 });
 
@@ -150,17 +172,33 @@ test('resorting during a lookup prioritizes the new visible order after that loo
   hnd.hidden = true;
   release();
   await until(4);
-  assert.deepEqual(calls, ['ICN/business', 'PVG/economy', 'ICN/economy', 'PVG/business']);
+  assert.deepEqual(calls, ['ICN/business', 'PVG/economy', 'PVG/business', 'ICN/economy']);
 });
 
-test('without a selected sort, earlier dates and then fewer points go first', async (t) => {
-  const { calls, until } = setup(
+test('without a sort follow the visible rows and check fewer points first within each row', async (t) => {
+  const { calls, until } = setup(t, row('ICN', 55, 50, 9) + row('HND', 35) + row('PVG', 25), '');
+  await until(4);
+  assert.deepEqual(calls, ['ICN/business', 'ICN/economy', 'HND/economy', 'PVG/economy']);
+});
+
+test('one local read fills cached fares behind a slow first row without starting more checks', async (t) => {
+  const { calls, until, body, cacheReads, release } = setup(
     t,
-    row('ICN', 10, undefined, 9) + row('HND', 35) + row('PVG', 25),
-    '',
+    row('ICN', 35, 153) + row('HND', 35, 188.5) + row('HND', 50, 225, 7, 'SkyMiles'),
+    'business',
+    true,
+    'HND',
   );
-  await until(3);
-  assert.deepEqual(calls, ['PVG/economy', 'HND/economy', 'ICN/economy']);
+  await until(1);
+  assert.deepEqual(cacheReads, [['ICN/economy', 'HND/business', 'HND/economy']]);
+  assert.equal(body.querySelectorAll('.pl-rate[data-status="loading"]').length, 1);
+  assert.equal(body.querySelectorAll('.pl-rate[data-status="priced"]').length, 4);
+  assert.deepEqual(calls, ['ICN/business']);
+  release();
+  await until(2);
+  assert.deepEqual(calls, ['ICN/business', 'ICN/economy']);
+  assert.equal(body.querySelectorAll('.pl-rate[data-status="priced"]').length, 6);
+  assert.equal(cacheReads.length, 1);
 });
 
 test('skip awards hidden by a sticky header or barely entering the viewport', async (t) => {
@@ -200,8 +238,9 @@ test('clicking a queued price promotes it without opening a second comparison ta
   Object.defineProperty(event, 'isTrusted', { value: true });
   chip.dispatchEvent(event);
   await pause(120);
+  assert.equal(chip.textContent, 'Next');
   assert.deepEqual(calls, ['ICN/business']);
   release();
   await until(4);
-  assert.deepEqual(calls, ['ICN/business', 'HND/economy', 'HND/business', 'ICN/economy']);
+  assert.deepEqual(calls, ['ICN/business', 'HND/economy', 'ICN/economy', 'HND/business']);
 });

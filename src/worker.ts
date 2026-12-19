@@ -29,7 +29,15 @@ interface SessionState {
   lastOpen?: number;
   [key: PriceKey]: CachedQuote | undefined;
 }
-type Reply = (response: LookupResult | Job | { ok: true } | { reloading: boolean } | null) => void;
+type Reply = (
+  response:
+    | LookupResult
+    | Job
+    | { ok: true }
+    | { reloading: boolean }
+    | { quotes: Record<string, Quote> }
+    | null,
+) => void;
 type Interruption = 'cancelled' | 'closed';
 interface ManagedTab {
   tab: number;
@@ -89,6 +97,37 @@ function itinerary(url: unknown): string | undefined {
 
 const publicQuote = ({ offer, expires }: Quote): Quote => ({ offer, expires });
 
+function fresh(quote?: CachedQuote) {
+  return quote?.offer && quote.expires > Date.now() ? quote : undefined;
+}
+
+async function readQuotes(queries: Query[], extra: string[] = []): Promise<SessionState> {
+  // Positive stop limits share the same Flights search. A winner from a wider
+  // search still wins a narrower one if it qualifies. Nonstop is a separate search.
+  const requests = queries.map((q) => {
+    const key = priceKey(q);
+    const wider: PriceKey[] = [];
+    if (q.stops > 0) {
+      for (let stops = q.stops + 1; stops <= 5; stops++) wider.push(priceKey({ ...q, stops }));
+    }
+    return { key, wider, limit: q.stops };
+  });
+  const keys = new Set(requests.flatMap(({ key, wider }) => [key, ...wider]));
+  const data = await readSession([...keys, ...extra]);
+  const aliases: Record<PriceKey, CachedQuote> = {};
+  for (const { key, wider, limit } of requests) {
+    if (fresh(data[key])) continue;
+    for (const candidate of wider) {
+      const quote = fresh(data[candidate]);
+      if (quote && quote.offer.stops <= limit && quote.expires > (aliases[key]?.expires ?? 0))
+        aliases[key] = quote;
+    }
+  }
+  // Keep the original expiry and itinerary link for openComparison under the new key.
+  if (Object.keys(aliases).length) await session.set(aliases);
+  return { ...data, ...aliases };
+}
+
 async function openComparison(
   q: Query,
   expires: unknown,
@@ -141,13 +180,13 @@ const silentTimeout = (job: Job) =>
   finish(job, { error: job.trigger === 'visible' ? 'blocked' : 'timeout' });
 
 async function lookup(q: Query, trigger: Trigger, sourceId: number, reply: Reply): Promise<void> {
-  if (restartingExtension()) return reply({ error: 'busy', waitMs: 1500 });
+  if (__POINTLENS_DEV__ && restartingExtension()) return reply({ error: 'busy', waitMs: 1500 });
   const key = priceKey(q);
-  const data = await readSession([key, 'pause', 'lastOpen']);
-  const cached = data[key];
-  if (cached && cached.expires > Date.now()) return reply(publicQuote(cached));
+  const data = await readQuotes([q], ['pause', 'lastOpen', 'job']);
+  const cached = fresh(data[key]);
+  if (cached) return reply(publicQuote(cached));
   if (data.pause && data.pause > Date.now()) return reply({ error: 'blocked', until: data.pause });
-  if (await current()) return reply({ error: 'busy', waitMs: 1200 });
+  if (data.job) return reply({ error: 'busy', waitMs: 1200 });
   const waitMs = (data.lastOpen ?? 0) + 2500 - Date.now();
   if (waitMs > 0) return reply({ error: 'busy', waitMs });
 
@@ -172,15 +211,18 @@ async function lookup(q: Query, trigger: Trigger, sourceId: number, reply: Reply
     trigger,
     tab: tab.id,
     owner: sourceId,
-    until: Date.now() + 26_000,
+    until: Date.now() + (trigger === 'visible' ? 15_000 : 26_000),
     token: crypto.randomUUID(),
   };
   managed = { tab: job.tab, token: job.token, reply };
   try {
     await session.set({ job, lastOpen: Date.now() });
     if (managed.interrupted) return finish(job, { error: managed.interrupted }, true);
-    timer = setTimeout(() => ordered(() => silentTimeout(job)), 26_500);
-    chrome.alarms.create('lookup-timeout', { when: job.until + 1000 });
+    timer = setTimeout(
+      () => ordered(() => silentTimeout(job)),
+      Math.max(0, job.until - Date.now()),
+    );
+    chrome.alarms.create('lookup-timeout', { when: job.until });
   } catch {
     if ((await current().catch(() => null))?.token === job.token)
       return finish(job, { error: 'failed' });
@@ -228,7 +270,28 @@ function selectedOffer(value: unknown, choice?: Selected): Offer | undefined {
 }
 
 async function handle(msg: Record<string, unknown>, sender: Sender, reply: Reply): Promise<void> {
-  if (msg.type === 'checkBuild') {
+  if (msg.type === 'cached') {
+    if (
+      !seats(sender.url) ||
+      !sender.tab?.active ||
+      sender.tab.id === undefined ||
+      !Array.isArray(msg.queries) ||
+      msg.queries.length > 64
+    )
+      return reply(null);
+    const queries: unknown[] = [...msg.queries];
+    if (!queries.every(P.valid)) return reply(null);
+    const quotes: Record<string, Quote> = {};
+    if (queries.length) {
+      const data = await readQuotes(queries);
+      for (const q of queries) {
+        const cached = fresh(data[priceKey(q)]);
+        if (cached) quotes[P.key(q)] = publicQuote(cached);
+      }
+    }
+    return reply({ quotes });
+  }
+  if (__POINTLENS_DEV__ && msg.type === 'checkBuild') {
     if (!seats(sender.url) || !sender.tab?.active || sender.tab.id === undefined)
       return reply(null);
     return reply({ reloading: await checkBuild(msg.id) });

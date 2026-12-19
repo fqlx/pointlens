@@ -6,12 +6,12 @@ import { setImmediate as settle } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
 
-const extension = join(import.meta.dirname, '../PointLens-Auto');
-const content = readFileSync(join(extension, 'content.js'), 'utf8');
-const { id }: { id: string } = JSON.parse(readFileSync(join(extension, 'build.json'), 'utf8'));
+const development = join(import.meta.dirname, '../PointLens-Dev');
+const content = readFileSync(join(development, 'content.js'), 'utf8');
+const { id }: { id: string } = JSON.parse(readFileSync(join(development, 'build.json'), 'utf8'));
 const transition = id + ':' + 'a'.repeat(64);
 
-async function results() {
+async function results(script = content) {
   const { window, document } = parseHTML(`<html><body><table><tr>
     <td data-col-id="date">Jan 7, 2027</td>
     <td data-col-id="source">Atmos</td>
@@ -29,7 +29,7 @@ async function results() {
       state.reloads++;
     },
   };
-  let tick: () => Promise<void> = () => assert.fail('Missing polling timer');
+  let poll: (() => Promise<void>) | undefined;
   type Change = (data: unknown, area: string) => void;
   let signal: Change = () => assert.fail('Missing storage listener');
   const runtime = {
@@ -40,7 +40,7 @@ async function results() {
       return { reloading: state.changed };
     },
   };
-  runInNewContext(content, {
+  runInNewContext(script, {
     window,
     document,
     location,
@@ -64,7 +64,7 @@ async function results() {
       timers.delete(ms);
     },
     setInterval(fn: () => Promise<void>, ms: number) {
-      if (ms === 4000) tick = fn;
+      if (ms === 4000) poll = fn;
     },
   });
   await settle();
@@ -74,7 +74,11 @@ async function results() {
     document,
     location,
     runtime,
-    tick,
+    polling: !!poll,
+    tick() {
+      assert.ok(poll, 'Missing polling timer');
+      return poll();
+    },
     notify(value = transition) {
       signal({ pointLensReload: { newValue: value } }, 'local');
     },
@@ -96,6 +100,18 @@ async function results() {
     },
   };
 }
+
+test('the public content script neither polls for builds nor reloads on development signals', async () => {
+  const ui = await results(
+    readFileSync(join(import.meta.dirname, '../PointLens-Auto/content.js'), 'utf8'),
+  );
+  assert.equal(ui.polling, false);
+  ui.notify();
+  ui.resume();
+  ui.focus();
+  assert.equal(ui.state.checks, 0);
+  assert.equal(ui.state.reloads, 0);
+});
 
 test('a completed change refreshes results once and defers background tabs until focus', async () => {
   const first = await results();

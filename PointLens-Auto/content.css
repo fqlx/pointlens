@@ -47,6 +47,17 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.25px;
 }
+/* Reserve the space so points stay put. Only a running check shows dots. */
+.pl-fare > .pl-rate[data-status='queued'] {
+  visibility: hidden;
+}
+.pl-fare:hover > .pl-rate[data-status='queued'],
+button:focus-visible .pl-fare > .pl-rate[data-status='queued'] {
+  visibility: visible;
+}
+.pl-rate[data-status='queued']::before {
+  content: 'Check';
+}
 .pl-fare > .pl-rate[data-status='priced'] {
   color: #005d50;
   background: #d8f7eb;

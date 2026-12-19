@@ -17,19 +17,15 @@ interface Candidate {
   requested: number;
 }
 
-// Sort visible cells without moving the Seats.aero rows. The cash fare
-// isn't known yet, so unsorted searches use date and award price.
+// Follow the visible rows, finishing one before moving down the table.
+// The selected cabin wins within each row. A user click always goes first.
 export function comparePriority(a: Candidate, b: Candidate): number {
   const manual = a.requested - b.requested;
   if (manual) return manual;
+  const row = a.top - b.top;
+  if (row) return row;
   const selected =
     Number(b.sortedBy === b.record.q.cabin) - Number(a.sortedBy === a.record.q.cabin);
   if (selected) return selected;
-  if (!a.sortedBy && !b.sortedBy) {
-    const date = a.record.q.date.localeCompare(b.record.q.date);
-    if (date) return date;
-    const points = a.record.points - b.record.points;
-    if (points) return points;
-  }
-  return a.top - b.top || a.left - b.left;
+  return a.record.points - b.record.points || a.left - b.left;
 }

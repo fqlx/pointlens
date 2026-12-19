@@ -10,16 +10,27 @@ PointLens shows the value of each point next to award prices on Seats.aero. It c
 4. Open **pointlens-main** and select the **PointLens-Auto** folder inside it.
 5. Open [Seats.aero](https://seats.aero/search) and search for a flight, or refresh your existing results.
 
-Stay on the results tab. You’ll see **…** next to the points while prices load, then a value like **7.85¢/pt**. Hover for the cash fare or click the value to open Google Flights.
+Stay on the results tab. You’ll see **…** beside the award being checked, then a value like **7.85¢/pt**. Hover for the cash fare or click the value to open Google Flights.
 
 **Keep the PointLens-Auto folder in place.** Chrome loads the extension from that folder. You can delete the ZIP.
 
+## Update PointLens
+
+GitHub installs are manual. PointLens doesn’t check for or download updates.
+
+1. **[Download the latest ZIP](https://github.com/fqlx/pointlens/archive/refs/heads/main.zip)** and unzip it.
+2. Open the new **PointLens-Auto** folder. Copy everything inside it into your **existing PointLens-Auto** folder. Choose **Replace** when asked.
+3. Go to `chrome://extensions` and click the **Reload** icon ↻ on the PointLens card.
+4. Refresh your [Seats.aero](https://seats.aero/search) results.
+
+You only need **Load unpacked** the first time. To check your installed version, open PointLens from Chrome’s Extensions menu.
+
 <details>
-<summary>Having trouble installing or updating?</summary>
+<summary>Troubleshooting</summary>
 
 - **Chrome says the manifest is missing.** Select the inner **PointLens-Auto** folder that contains `manifest.json`.
 - **Prices appear twice.** Disable older copies of PointLens at `chrome://extensions`.
-- **Updating an existing copy?** Download and unzip the latest version, replace the files in your installed **PointLens-Auto** folder, click the reload icon on the PointLens card at `chrome://extensions`, then refresh Seats.aero.
+- **Still seeing the old version?** Check that the new files went directly into the folder Chrome loads. There should be a single **PointLens-Auto** folder with `manifest.json` inside.
 
 </details>
 
@@ -33,7 +44,9 @@ In this example, **35,000 points + $5.60** saves **$1,022.40** compared with a $
 
 PointLens works in desktop Chrome with English-language results and USD. No API key or paid fare service is required. Leave the temporary Google Flights tabs in the background while PointLens checks fares.
 
-PointLens starts with the cabin you sorted by, from the top of the screen down. With no sort selected, it checks earlier dates first, then lower points prices. Scroll or change the sort and the next check follows the new view. Click the dots to move an award up next. Matching awards share one cash lookup, so several values can appear together. Each program’s fees are still calculated separately.
+PointLens works down the visible rows. Within each row it checks the cabin you sorted by first, then the remaining awards from lowest to highest points. Scroll or change the sort and the next check follows the new view.
+
+Only the active check shows **…**. Hover over a waiting award and click **Check** to move it up next. Cached fares can appear immediately, and matching awards can fill in together. Each program’s fees are calculated separately.
 
 | Action | What happens |
 | --- | --- |
@@ -57,10 +70,10 @@ The comparison can have a different airline, departure time, baggage allowance o
 
 ## If a badge says Retry
 
-Hover for the reason. PointLens shows **Retry** when it cannot confirm a comparable fare, when the lookup times out or when you take over the temporary tab. Leave the temporary tab in the background and click **Retry** to try again. Failed searches are never repeated automatically.
+Hover for the reason. PointLens shows **Retry** when it cannot confirm a comparable fare, when the lookup times out or when you take over the temporary tab. Leave the temporary tab in the background and click **Retry** to try again. A manual retry gives a slow fare more time. Failed searches are never repeated automatically.
 
 - **Pause** can mean Google requested verification. PointLens stops lookups for 15 minutes when it detects a challenge.
-- If your copy says **Background search stopped**, update to the latest version. Reload both the extension and the Seats.aero page. The new tooltip distinguishes a closed comparison tab from an activated one.
+- If your copy says **Background search stopped**, [update PointLens](#update-pointlens) for more specific error messages.
 
 ## Privacy and limits
 
@@ -68,7 +81,7 @@ PointLens is an independent, experimental extension. Google restricts automated 
 
 Searches run in your Chrome profile. Google receives the airports, date, cabin and any nonstop preference. Your browser may keep a history, and Google may associate searches with your account. PointLens does not send points, balances, award fees or loyalty program names to Google. It has no separate fare server.
 
-Page scripts run on Seats.aero and Google Flights. The Flights script checks whether its tab belongs to a pending lookup before inspecting fares. Chrome storage holds session data and local reload information. Alarms clean up stalled lookups. Quotes and itinerary links are reused for 15 minutes per route, date, cabin and stop limit. Fees are calculated separately for each award. Expired quotes can remain in session storage until cleared or the session ends.
+Page scripts run on Seats.aero and Google Flights. The Flights script checks whether its tab belongs to a pending lookup before inspecting fares. Chrome storage holds session data and the time you last cleared prices. Alarms clean up stalled lookups. Quotes and itinerary links are reused for 15 minutes per route, date and cabin. A fare from a broader search can also serve a tighter stop limit if the itinerary meets it. Nonstop searches stay separate. Expired quotes can remain in session storage until cleared or the session ends.
 
 ## Development
 
@@ -79,20 +92,19 @@ npm install --ignore-scripts
 npm run check
 ```
 
-### Local hot reload
+### Hot reload for development
 
-PointLens only checks local files and never downloads code from GitHub. If copying a build by hand, copy `build.json` last.
+1. Run `npm run dev` to create **PointLens-Dev** and watch for edits.
+2. In `chrome://extensions`, disable the public copy, then choose **Load unpacked** and select **PointLens-Dev**. Chrome labels this copy **(Dev)**.
+3. Keep Seats.aero results in focus. Edit TypeScript in `src/` or the HTML, CSS, icons and manifest in `PointLens-Auto/`. The watcher writes only to `PointLens-Dev/`. Stop it with Ctrl+C.
 
-Run `npm run dev` while editing `src/` or the extension's HTML, CSS, icons and manifest. The watcher rebuilds the unpacked extension in `PointLens-Auto/`. A one-time `npm run build` also triggers a reload if the output changed. Stop the watcher with Ctrl+C.
-
-While an award table is in focus, PointLens checks its own local `build.json` every four seconds and after a comparison. It waits for an active lookup or verification pause to finish. Once the build changes, PointLens restarts and refreshes the results page. Other open results tabs wait until you return to them. Checks are deferred while an input or dialog is active. Unsaved page state can be lost on refresh. The session price cache starts fresh.
-
-The build marker covers the packaged scripts and static assets. It is written last, so failed builds and unchanged output do not trigger a reload. There is no development server or new host permission. If you loaded a different folder or a refresh did not complete, reload the extension once and refresh the results tab.
+Only the development copy checks its local `build.json`. It checks every four seconds and after fare comparisons, waits for active lookups and verification pauses to finish, then reloads a changed build and refreshes the results page. A refresh can discard unsaved page state. Failed builds and unchanged output leave the page alone.
 
 | Command | Purpose |
 | --- | --- |
-| `npm run build` | Bundle the four Chrome entry points using esbuild. |
-| `npm run dev` | Watch TypeScript and extension assets and trigger local hot reload. |
+| `npm run build` | Build the public extension in `PointLens-Auto/` without hot reload. |
+| `npm run build:dev` | Build the development copy in `PointLens-Dev/` once. |
+| `npm run dev` | Watch source files and rebuild the development copy with hot reload. |
 | `npm test` | Build and run the offline Node test suite. |
 | `npm run format` | Apply Prettier to the source, test files and tooling. |
 | `npm run check` | Run strict TypeScript checks, ESLint with typescript-eslint, formatting checks, bundle verification and tests. |

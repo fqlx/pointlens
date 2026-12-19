@@ -1,4 +1,4 @@
-import type { LookupResult, Trigger } from './types.ts';
+import type { LookupResult, Query, Trigger } from './types.ts';
 import {
   type Award,
   type AwardDetails,
@@ -35,7 +35,8 @@ interface FeeProbe {
 
 const records = new Map<Element, Badge>();
 const answers = new Map<string, CachedResult>();
-const pending = new Set<string>();
+let pending: Badge | undefined;
+const cacheChecked = new Set<string>();
 const attempted = new Set<string>();
 // Trusted clicks promote a visible comparison without interrupting the current tab.
 const requests = new Map<string, number>();
@@ -52,10 +53,13 @@ let settleUntil = 0;
 let waitUntil = 0;
 let pausedUntil = 0;
 let lastKeyboard = 0;
-const build = watchBuild(
-  () => records.size > 0,
-  () => pending.size > 0 || pausedUntil > Date.now(),
-);
+let build: ReturnType<typeof watchBuild>;
+if (__POINTLENS_DEV__) {
+  build = watchBuild(
+    () => records.size > 0,
+    () => !!pending || pausedUntil > Date.now(),
+  );
+}
 
 function current(record: Badge): boolean {
   return (
@@ -91,13 +95,33 @@ const viewport =
     : null;
 
 function canStart(): boolean {
-  return !build.refreshing() && !document.hidden && document.hasFocus();
+  return !(__POINTLENS_DEV__ && build.refreshing()) && !document.hidden && document.hasFocus();
 }
 
 function schedule(settle = false): void {
-  if (settle) settleUntil = Date.now() + 400;
+  if (settle) settleUntil = Date.now() + 250;
   if (!canStart() || queueTimer) return;
   queueTimer = setTimeout(nextVisible, Math.max(70, settleUntil - Date.now()));
+}
+
+// Restore already verified fares in one local read, even if a different
+// route is still being priced. Cache misses stay in normal screen order.
+async function restorePrices(queries: Map<string, Query>): Promise<void> {
+  const generation = epoch;
+  const result = await chrome.runtime
+    .sendMessage({ type: 'cached', queries: [...queries.values()] })
+    .catch(() => null);
+  if (generation !== epoch || !result?.quotes) return;
+  let changed = false;
+  for (const key of queries.keys()) {
+    const quote = result.quotes[key];
+    if (!quote || quote.expires <= Date.now() || pending?.key === key || attempted.has(key))
+      continue;
+    answers.set(key, quote);
+    requests.delete(key);
+    changed = true;
+  }
+  if (changed) repaint();
 }
 
 function position(record: Badge, headerBottom = 0): DOMRect | undefined {
@@ -144,7 +168,7 @@ function nextVisible(): void {
     if (rect)
       rows.push({
         record,
-        top: rect.top,
+        top: badge.closest('tr')?.getBoundingClientRect().top ?? rect.top,
         left: rect.left,
         wantCash,
         wantFee,
@@ -154,11 +178,20 @@ function nextVisible(): void {
   }
   rows.sort(comparePriority);
   const cash = rows.find((item) => item.wantCash);
-  if (cash && !pending.size && pausedUntil <= Date.now()) {
+  if (cash && !pending && pausedUntil <= Date.now()) {
     if (Date.now() >= waitUntil) {
       void lookup(cash.record, requests.has(cash.record.key) ? 'click' : 'visible');
     } else if (!queueTimer) queueTimer = setTimeout(nextVisible, waitUntil - Date.now());
   }
+
+  const fresh = new Map<string, Query>();
+  for (const { record, wantCash } of rows) {
+    if (!wantCash || cacheChecked.has(record.key)) continue;
+    cacheChecked.add(record.key);
+    if (record.key !== pending?.key) fresh.set(record.key, record.q);
+    if (fresh.size === 64) break;
+  }
+  if (fresh.size) void restorePrices(fresh);
 
   // Cash lookups share route keys. Read local fees per individual award and
   // leave any tooltip the user is inspecting alone.
@@ -180,23 +213,23 @@ function nextVisible(): void {
 }
 
 async function lookup(record: Badge, trigger: Trigger): Promise<void> {
-  if (build.refreshing()) return;
+  if (__POINTLENS_DEV__ && build.refreshing()) return;
   const { key, q } = record;
-  if (pending.has(key) || document.hidden || !current(record) || priced(record)) return;
+  if (pending?.key === key || document.hidden || !current(record) || priced(record)) return;
   if (trigger === 'click') {
     if (pausedUntil > Date.now()) return;
     if (!requests.has(key)) requests.set(key, ++requestOrder);
     // A retry must stay eligible if the current lookup is still running.
     attempted.delete(key);
     answers.delete(key);
-    if (pending.size || Date.now() < waitUntil) {
+    if (pending || Date.now() < waitUntil) {
       repaint();
       schedule();
       return;
     }
   }
   const generation = epoch;
-  pending.add(key);
+  pending = record;
   repaint();
   let result: LookupResult;
   try {
@@ -207,17 +240,17 @@ async function lookup(record: Badge, trigger: Trigger): Promise<void> {
     result = { error: 'failed' };
   }
   if (generation !== epoch) return;
-  pending.delete(key);
+  pending = undefined;
 
   if (result.error === 'busy') {
     // No search started. Wait until the worker becomes available.
     waitUntil = Date.now() + (result.waitMs || 1200);
   } else if (result.error !== 'cleared') {
     requests.delete(key);
-    attempted.add(key);
     if (result.offer) {
       answers.set(key, result);
     } else {
+      attempted.add(key);
       if (result.error === 'blocked') pausedUntil = result.until || Date.now() + 900_000;
       // Keep the real failure reason available until retry.
       answers.set(key, {
@@ -227,7 +260,7 @@ async function lookup(record: Badge, trigger: Trigger): Promise<void> {
     }
   }
   repaint();
-  if (result.error !== 'busy') void build.check();
+  if (__POINTLENS_DEV__ && result.error !== 'busy') void build.check();
   schedule();
 }
 
@@ -378,7 +411,8 @@ function paint(record: Badge): void {
   const row = probe?.record === record ? null : readTooltip(record);
   const display = displayFor(record, {
     entry: cached(record),
-    pending: pending.has(key),
+    pending: pending === record,
+    next: pending?.key !== key && requests.keys().next().value === key,
     paused: pausedUntil > Date.now(),
     attempted: attempted.has(key),
   });
@@ -593,12 +627,14 @@ window.addEventListener('focus', () => schedule(true));
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.pointLensReload) build.onChange(changes.pointLensReload.newValue);
+  if (__POINTLENS_DEV__ && changes.pointLensReload)
+    build.onChange(changes.pointLensReload.newValue);
   if (!changes.cleared) return;
   endProbe();
   epoch++;
   answers.clear();
-  pending.clear();
+  pending = undefined;
+  cacheChecked.clear();
   attempted.clear();
   requests.clear();
   dismiss();

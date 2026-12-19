@@ -54,7 +54,8 @@ async function setup() {
   const expires = Date.now() + 900000;
   const chrome = {
     runtime: {
-      async sendMessage(msg: Message) {
+      async sendMessage(msg: Message | { type: 'cached'; queries: Query[] }) {
+        if (msg.type === 'cached') return { quotes: {} };
         messages.push(structuredClone(msg));
         if (msg.type === 'openComparison') return { ok: true };
         const offer = {
@@ -101,7 +102,8 @@ async function showTooltip(host: HTMLElement) {
 
 test('redraw and hover do not force lookups, a trusted click checks the current row and applies its live fee', async () => {
   const { body, rates, fire, messages } = await setup();
-  assert.deepEqual(rates(), ['…', '…']);
+  assert.deepEqual(rates(), ['', '']);
+  assert.equal(body.querySelectorAll('.pl-rate[data-status="queued"]').length, 2);
   body.innerHTML = award(10) + award(11);
   await pause(180);
   const chip = mustFind(body, '.pl-rate');
@@ -120,10 +122,10 @@ test('redraw and hover do not force lookups, a trusted click checks the current 
     { ...q },
     { from: 'LGA', to: 'MIA', date: '2027-02-10', cabin: 'economy', stops: 0 },
   );
-  assert.deepEqual(rates(), ['1.15¢/pt*', '…']);
+  assert.deepEqual(rates(), ['1.15¢/pt*', '']);
 
   const tip = await showTooltip(mustFind(body, 'button'));
-  assert.deepEqual(rates(), ['1.10¢/pt', '…']);
+  assert.deepEqual(rates(), ['1.10¢/pt', '']);
   const summary = mustFind(tip, '.pl-summary').textContent ?? '';
   assert.match(summary, /\$132/);
   assert.match(summary, /American/);
@@ -134,7 +136,7 @@ test('redraw and hover do not force lookups, a trusted click checks the current 
   await pause(1000);
   fire(second, 'pointerleave');
   assert.equal(messages.length, 1, 'hover only shows the breakdown and never starts a lookup');
-  assert.equal(rates()[1], '…');
+  assert.equal(rates()[1], '');
 });
 
 test('priced chip, native tooltip and Shift+Enter open only the current comparison', async () => {

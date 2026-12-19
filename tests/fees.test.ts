@@ -8,6 +8,7 @@ import { parseHTML } from 'linkedom';
 import type { Query, Trigger } from '../src/types.ts';
 
 type Lookup = { type: 'lookup'; trigger: Trigger; q: Query };
+type Message = Lookup | { type: 'cached'; queries: Query[] };
 const bundle = readFileSync(join(import.meta.dirname, '../PointLens-Auto/content.js'), 'utf8');
 
 function badgeAt(badges: HTMLElement[], index: number) {
@@ -155,7 +156,8 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
 
   const chrome = {
     runtime: {
-      async sendMessage(msg: Lookup) {
+      async sendMessage(msg: Message) {
+        if (msg.type === 'cached') return { quotes: {} };
         lookups.push(msg);
         const offer = {
           cash: 1001,
@@ -307,7 +309,8 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
   }
   const chrome = {
     runtime: {
-      async sendMessage() {
+      async sendMessage(msg: Message) {
+        if (msg.type === 'cached') return { quotes: {} };
         ++queries;
         return {
           offer: {

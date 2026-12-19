@@ -1,6 +1,6 @@
 {
   "name": "pointlens",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,14 +8,16 @@
   },
   "scripts": {
     "build": "node scripts/build.ts",
+    "build:dev": "node scripts/build.ts --dev",
     "dev": "node scripts/build.ts --watch",
     "check:build": "node scripts/build.ts --check",
     "typecheck": "tsc --noEmit",
     "lint": "eslint --flag unstable_native_nodejs_ts_config src tests scripts eslint.config.ts",
     "format": "prettier --write src tests scripts eslint.config.ts package.json tsconfig.json",
     "format:check": "prettier --check src tests scripts eslint.config.ts package.json tsconfig.json",
-    "test": "npm run build && node --test tests/*.test.ts",
-    "check": "npm run typecheck && npm run lint && npm run format:check && npm run check:build && node --test tests/*.test.ts"
+    "test:bundles": "npm run build:dev && node --test tests/*.test.ts",
+    "test": "npm run build && npm run test:bundles",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run check:build && npm run test:bundles"
   },
   "devDependencies": {
     "@eslint/js": "9.39.4",

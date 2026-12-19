@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "PointLens Auto for Seats.aero",
   "description": "See cents per point after known USD award fees on Seats.aero. Click a price to open Google Flights.",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "minimum_chrome_version": "109",
   "permissions": ["storage", "alarms"],
   "background": {
