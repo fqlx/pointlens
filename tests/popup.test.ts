@@ -1,95 +1,103 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate as settle } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
+import { read, setup, popup as sender } from './harness.ts';
+type Changes = Record<string, { newValue: unknown }>;
 
-const load = (name: string) =>
-  readFileSync(join(import.meta.dirname, '../PointLens-Auto', name), 'utf8');
-
-const bundled: { version: string } = JSON.parse(load('manifest.json'));
-async function popup({ version = bundled.version, fail = false } = {}) {
-  const { document } = parseHTML(load('popup.html'));
-  let localAccesses = 0;
+async function popup(s = setup(), version = '2.0.0') {
+  const { document } = parseHTML(read('popup.html'));
   const messages: unknown[] = [];
+  const failure = { read: false, send: false };
+  let changed: (data: Changes, area: string) => void = () => assert.fail('no change listener');
   const chrome = {
-    get storage() {
-      localAccesses++;
-      throw Error('The popup should not access stored preferences');
+    storage: {
+      local: {
+        async get(k: string) {
+          if (failure.read) throw Error('read failure');
+          return { [k]: s.local[k] };
+        },
+      },
+      onChanged: {
+        addListener(fn: typeof changed) {
+          changed = fn;
+        },
+      },
     },
     runtime: {
       getManifest: () => ({ version }),
-      async sendMessage(payload: unknown) {
-        messages.push(structuredClone(payload));
-        if (fail) throw Error('Worker unavailable');
-        return { ok: true };
+      async sendMessage(m: unknown) {
+        messages.push(structuredClone(m));
+        if (failure.send) throw Error('service worker unavailable');
+        return s.call(m, sender);
       },
     },
   };
-  runInNewContext(load('popup.js'), { chrome, document });
+  runInNewContext(read('popup.js'), { chrome, document, setTimeout: () => 1, clearTimeout() {} });
+  const status = () => document.getElementById('status')?.textContent;
+  const clear = document.querySelector<HTMLButtonElement>('#clear')!;
   await settle();
-  const clear = document.querySelector<HTMLButtonElement>('#clear');
-  assert.ok(clear);
-  return {
-    document,
-    localAccesses: () => localAccesses,
-    messages,
-    clear,
-    version: document.querySelector('#version')?.textContent,
-    status: () => document.querySelector('#status')?.textContent,
-  };
+  return { document, status, clear, changed, failure, messages, s };
 }
-
-test('popup shows the version loaded by Chrome even when an older build is active', async () => {
-  assert.equal((await popup({ version: '1.5.0' })).version, 'v1.5.0');
-  assert.equal((await popup()).version, 'v' + bundled.version);
+test('toolbar shows the running version without update prompts or remote code', async () => {
+  const ui = await popup(setup(), '1.5.0');
+  assert.equal(ui.document.querySelector('#version')?.textContent, 'v1.5.0');
+  assert.equal(ui.document.querySelector('#update,#apply,button:not(#clear)'), null);
+  assert.doesNotMatch(read('popup.js'), /build\.json|checkBuild|runtime\.reload|\bfetch\(/);
+  assert.deepEqual(ui.messages, []);
+});
+test('the toolbar has one action, even when an older installation had every switch off', async () => {
+  const s = setup();
+  s.local.preferences = { automatic: false, background: false, verify: false };
+  const { document, messages } = await popup(s);
+  assert.equal(document.querySelector('input,select,[role=switch],details'), null);
+  assert.equal(document.querySelectorAll('button').length, 1);
+  assert.equal(document.querySelector('button')?.textContent, 'Clear prices');
+  assert.match(document.getElementById('hint')!.textContent!, /in the background/);
+  assert.doesNotMatch(
+    document.body.textContent!,
+    /Automatic estimates|Keep checking|price on click/,
+  );
+  assert.deepEqual(messages, []);
 });
 
-test('popup shows automatic pricing without mode controls or stored preferences', async () => {
-  const ui = await popup();
-  assert.equal(ui.document.querySelector('form,input,select,[role="radio"]'), null);
-  assert.match(ui.document.querySelector('.hint')?.textContent ?? '', /automatically/);
-  assert.equal(ui.messages.length, 0);
-  assert.equal(ui.localAccesses(), 0);
+test('clear only drops the quote cache, leaving the pause visible', async () => {
+  const s = setup();
+  await s.quote();
+  s.local.searchPause = { until: Date.now() + 300000, reason: 'rate' };
+  const ui = await popup(s);
+  const notice = ui.document.querySelector<HTMLElement>('#notice')!;
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent!, /limited.*resume at/);
   ui.clear.click();
   await settle();
-  assert.deepEqual(ui.messages, [{ type: 'clear' }]);
   assert.equal(ui.status(), 'Cleared');
-  assert.equal(ui.clear.disabled, false);
-  assert.equal(ui.localAccesses(), 0);
+  assert.equal(Object.keys(s.session).filter((k) => k.startsWith('price:')).length, 0);
+  assert.equal(notice.hidden, false);
+  ui.changed({ searchPause: { newValue: null } }, 'local');
+  assert.equal(notice.hidden, true);
 });
-
-test('popup re-enables clear prices when the worker is disconnected', async () => {
-  const ui = await popup({ fail: true });
+test('popup re-enables clear after a connection failure', async () => {
+  const ui = await popup();
+  ui.failure.send = true;
   ui.clear.click();
   await settle();
   assert.equal(ui.status(), 'Unable to clear');
   assert.equal(ui.clear.disabled, false);
 });
-
-test('an older running version never triggers an update prompt or a build check', async () => {
-  const ui = await popup({ version: '1.5.0' });
-  assert.equal(ui.document.querySelector('#update, #apply, button:not(#clear)'), null);
-  assert.doesNotMatch(ui.document.body.textContent ?? '', /update|reload/i);
-  assert.deepEqual(ui.messages, []);
-  assert.equal(ui.localAccesses(), 0);
-  assert.doesNotMatch(load('popup.js'), /build\.json|checkBuild|runtime\.reload|fetch\(/);
+test('the compact guide explains estimates, missing fees and airline checks', async () => {
+  const { document } = await popup();
+  const guide = document.querySelector('.legend')!.textContent!;
+  assert.match(guide, /≈.*Estimate/);
+  assert.match(guide, /\*.*Before fees/);
+  const hint = document.getElementById('hint')!.textContent!.replace(/\s+/g, ' ');
+  assert.match(hint, /expire after 10 minutes/i);
+  assert.match(hint, /click.*airline price.*Google Flights/i);
 });
 
-test('the popup keeps fare and fee guidance visible and puts background details in a disclosure', async () => {
-  const { document } = await popup();
-  const guide = document.querySelector('ul')?.textContent ?? '';
-  assert.match(guide, /Hover.*value/);
-  assert.match(guide, /Google Flights/);
-  assert.match(guide, /USD/);
-  assert.match(guide, /before fees/);
-  const details = document.querySelector('details');
-  assert.ok(details && !details.hasAttribute('open'));
-  assert.equal(details.querySelector('summary')?.textContent, 'About fare checks');
-  assert.equal(
-    details.querySelector('a')?.getAttribute('href'),
-    'https://policies.google.com/terms?hl=en-US',
-  );
+test('public popup never exposes a manual development refresh', async () => {
+  const ui = await popup();
+  assert.equal(ui.document.querySelector('#reload-dev'), null);
+  assert.doesNotMatch(read('popup.js'), /Reload Dev|manual:|pointLensReload|\.reload\(/);
 });

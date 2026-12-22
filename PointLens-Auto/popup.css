@@ -1,205 +1,119 @@
 :root {
   color-scheme: light dark;
   font:
-    13px/1.4 -apple-system,
+    13px/1.45 -apple-system,
     BlinkMacSystemFont,
     system-ui,
     sans-serif;
-  --page: #f5f5f7;
-  --surface: #fff;
-  --text: #1d1d1f;
-  --secondary: #55565e;
-  --line: rgb(60 60 67 / 14%);
   --accent: #006b5a;
-  --hover: rgb(0 108 91 / 8%);
-  background: var(--page);
-  color: var(--text);
+  --muted: #585961;
+  --line: rgb(60 60 67 / 14%);
+  --tint: #edf7f4;
+  color: #1d1d1f;
+  background: white;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --page: #1c1c1e;
-    --surface: #2c2c2e;
-    --text: #f5f5f7;
-    --secondary: #c3c3ca;
+    --accent: #76e1c6;
+    --muted: #c3c3ca;
     --line: rgb(235 235 245 / 16%);
-    --accent: #65dfc5;
-    --hover: rgb(101 223 197 / 10%);
+    --tint: #183731;
+    color: #f5f5f7;
+    background: #1c1c1e;
   }
 }
 
 body,
-h1,
-h2,
-p,
-ul {
+h1 {
   margin: 0;
 }
-
-body {
-  width: 360px;
-}
-
 main {
-  padding: 18px 16px 10px;
+  width: 284px;
+  padding: 16px 18px 8px;
 }
-
 header,
 footer,
-li,
-summary,
-#clear {
+.legend,
+.legend span {
   display: flex;
   align-items: center;
+  gap: 9px;
 }
-
-header {
-  gap: 10px;
-  padding-inline: 2px;
-}
-
 h1 {
-  font-size: 20px;
-  letter-spacing: -0.6px;
+  font-size: 18px;
+  letter-spacing: -0.45px;
   font-weight: 650;
 }
-
 #version,
 #status {
   margin-left: auto;
+  color: var(--muted);
   font-size: 12px;
-  color: var(--secondary);
 }
-
-.hint {
-  margin: 14px 3px;
-  font-size: 14px;
-  line-height: 1.42;
+p {
+  margin: 12px 0;
   text-wrap: pretty;
 }
-
-ul,
-details {
-  background: var(--surface);
-  border-radius: 14px;
-  padding: 0;
-  list-style: none;
+#notice {
+  border-left: 3px solid var(--accent);
+  padding-left: 10px;
 }
-
-li {
-  gap: 12px;
-  padding-inline: 14px;
-}
-
-svg {
-  width: 21px;
-  height: 21px;
-  flex: none;
-  fill: none;
-  stroke: var(--accent);
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.8;
-}
-
-li div {
-  flex: 1;
-  padding-block: 12px;
-}
-
-li + li div {
-  border-top: 1px solid var(--line);
-}
-
-h2 {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.2px;
-}
-
-li p,
-details p {
-  margin-top: 2px;
-  color: var(--secondary);
-  text-wrap: pretty;
-}
-
-details {
-  margin-top: 10px;
-}
-
-summary {
-  font-weight: 500;
-  padding: 12px 14px;
-  justify-content: space-between;
-  cursor: pointer;
-  border-radius: inherit;
-}
-
-summary::-webkit-details-marker {
+#notice:not([hidden]) + #hint {
   display: none;
 }
-
-summary::after {
-  content: '';
-  width: 6px;
-  height: 6px;
-  margin-right: 3px;
-  border: solid var(--secondary);
-  border-width: 0 1.6px 1.6px 0;
-  transform: rotate(45deg) translateY(-2px);
+.legend {
+  gap: 18px;
+  color: var(--muted);
 }
-
-details[open] summary::after {
-  transform: rotate(225deg) translateY(-2px);
+.legend span {
+  gap: 5px;
 }
-
-details p {
-  padding: 0 14px 12px;
-  margin: 0;
-}
-
-footer {
-  margin-top: 6px;
-  padding-inline: 2px;
-}
-
-button {
-  border: 0;
-  cursor: pointer;
-  font: inherit;
-  font-weight: 500;
-  border-radius: 9px;
-}
-
-a,
-#clear {
+b {
+  min-width: 21px;
+  text-align: center;
   color: var(--accent);
+  background: var(--tint);
+  font: 600 16px/21px system-ui;
+  border-radius: 6px;
 }
-
-#clear {
+footer {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  margin-top: 14px;
+  padding-top: 5px;
+  border-top: 1px solid var(--line);
+}
+button {
+  color: var(--accent);
   background: transparent;
-  padding: 8px;
-  margin-left: -8px;
-  gap: 6px;
+  border: 0;
+  font: inherit;
+  font-weight: 550;
+  padding: 7px;
+  margin-left: -7px;
+  border-radius: 7px;
+  cursor: pointer;
 }
-
-#clear svg {
-  width: 16px;
-  height: 16px;
+button:hover {
+  background: var(--tint);
 }
-
-#clear:hover,
-summary:hover {
-  background: var(--hover);
+button:focus-visible {
+  outline: 2px solid var(--accent);
 }
-
 button:disabled {
   opacity: 0.6;
   cursor: default;
 }
-
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+#reload-dev {
+  margin-left: auto;
+  color: var(--muted);
+  margin-right: -7px;
+}
+#status:empty {
+  display: none;
+}
+#status:not(:empty) {
+  order: 1;
+  flex-basis: 100%;
 }

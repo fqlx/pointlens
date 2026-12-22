@@ -1,16 +1,16 @@
 // Minimal MV3 surface for this extension. Keep the request payloads explicit.
-import type { Query, Choice, SearchJob, Trigger, Offer, Quote, LookupResult } from './types.ts';
+import type { Query, Verification, Trigger, Offer, Quote, LookupResult } from './types.ts';
+import type { PauseReason } from './pause.ts';
 export interface BrowserTab {
   id?: number;
   active: boolean;
-  pinned: boolean;
   windowId: number;
-  url?: string;
 }
 export interface Sender {
   id?: string;
   tab?: BrowserTab;
   frameId?: number;
+  documentId?: string;
   url?: string;
 }
 interface EventSource<Args extends unknown[]> {
@@ -23,25 +23,23 @@ interface StorageArea {
 }
 type Acknowledgement = { ok?: boolean; error?: string };
 interface Messages {
-  (m: { type: 'cached'; queries: Query[] }): Promise<{ quotes: Record<string, Quote> } | null>;
+  (m: {
+    type: 'cached';
+    queries: Query[];
+  }): Promise<{ quotes: Record<string, Quote>; until?: number; reason?: PauseReason } | null>;
   (m: { type: 'checkBuild'; id: string }): Promise<{ reloading: boolean } | null>;
-  (m: { type: 'lookup'; trigger: Trigger; q: Query }): Promise<LookupResult>;
-  (m: { type: 'identify' }): Promise<SearchJob | null>;
+  (m: {
+    type: 'lookup';
+    trigger: Trigger;
+    q: Query;
+    requestId: number;
+    group?: Query[];
+  }): Promise<LookupResult>;
+  (m: { type: 'supersede'; requestId: number }): Promise<null>;
+  (m: { type: 'identify' }): Promise<Verification | null>;
+  (m: { type: 'confirm'; token: string; offer: Offer }): Promise<Acknowledgement | null>;
   (m: { type: 'clear' }): Promise<{ ok?: boolean }>;
   (m: { type: 'openComparison'; q: Query; expires: number }): Promise<Acknowledgement>;
-  (m: {
-    type: 'select';
-    token: string;
-    choice: Choice;
-    page?: string;
-  }): Promise<Acknowledgement | null>;
-  (m: {
-    type: 'result';
-    token: string;
-    error: string | null;
-    offer?: Offer;
-    page?: string;
-  }): Promise<Acknowledgement | null>;
 }
 declare global {
   const __POINTLENS_DEV__: boolean;
@@ -58,9 +56,16 @@ declare global {
     storage: {
       local: StorageArea;
       session: StorageArea;
-      onChanged: EventSource<[Record<string, { oldValue?: unknown; newValue?: unknown }>, string]>;
+      onChanged: EventSource<[Record<string, { newValue?: unknown }>, string]>;
     };
     tabs: {
+      sendMessage(
+        tabId: number,
+        message:
+          | { type: 'confirmed'; q: Query; previous: number; quote: Quote }
+          | { type: 'pricesReady'; keys: string[] },
+        options: { documentId: string },
+      ): Promise<unknown>;
       create(options: {
         url: string;
         windowId: number;
@@ -68,14 +73,7 @@ declare global {
         active: boolean;
       }): Promise<BrowserTab>;
       get(id: number): Promise<BrowserTab>;
-      remove(id: number): Promise<void>;
-      onActivated: EventSource<[{ tabId: number }]>;
       onRemoved: EventSource<[number]>;
-    };
-    alarms: {
-      create(name: string, details: { when: number }): void;
-      clear(name: string): Promise<boolean>;
-      onAlarm: EventSource<[{ name: string }]>;
     };
   };
 }

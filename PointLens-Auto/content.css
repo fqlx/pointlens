@@ -36,7 +36,6 @@
   box-sizing: border-box;
   min-width: 54px;
   text-align: center;
-  flex: none;
   white-space: nowrap;
   cursor: pointer;
   font:
@@ -47,16 +46,13 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.25px;
 }
-/* Reserve the space so points stay put. Only a running check shows dots. */
-.pl-fare > .pl-rate[data-status='queued'] {
-  visibility: hidden;
+/* Waiting prices keep their dots while the active lookup stands out. */
+.pl-fare > .pl-rate:is([data-status='queued'], [data-status='next']) {
+  color: #536e86;
 }
-.pl-fare:hover > .pl-rate[data-status='queued'],
-button:focus-visible .pl-fare > .pl-rate[data-status='queued'] {
-  visibility: visible;
-}
-.pl-rate[data-status='queued']::before {
-  content: 'Check';
+.pl-fare > .pl-rate:is([data-status='loading'], [data-status='shared']) {
+  background: #e3f2ff;
+  cursor: default;
 }
 .pl-fare > .pl-rate[data-status='priced'] {
   color: #005d50;
@@ -73,7 +69,7 @@ button:focus-visible .pl-fare > .pl-rate[data-status='queued'] {
   font-weight: 500;
   letter-spacing: -0.1px;
 }
-.pl-fare > .pl-rate:hover {
+.pl-fare > .pl-rate:is([data-status='queued'], [data-status='priced'], [data-status='empty']):hover {
   box-shadow: inset 0 0 0 1px currentColor;
 }
 .pl-summary {
@@ -155,4 +151,64 @@ button[data-pl-reading]:not(:hover):not(:focus-within) [data-reka-popper-content
 }
 .pl-summary .pl-price:focus-visible {
   outline: 2px solid currentColor;
+}
+
+/* Preserve column widths during a provider cooldown. Keep awards clickable. */
+.pl-fare > .pl-rate[data-status='waiting'] {
+  visibility: hidden;
+  pointer-events: none;
+}
+.pl-notice {
+  position: fixed;
+  z-index: 1000;
+  left: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 9px 10px 9px 14px;
+  box-sizing: border-box;
+  gap: 10px;
+  background: #142b34;
+  color: #fff;
+  box-shadow: 0 4px 16px #051c3026;
+  border-radius: 10px;
+  font: 400 12px/1.4 system-ui, sans-serif;
+}
+.pl-notice > strong {
+  color: #95f3d7;
+  font-weight: 600;
+}
+.pl-notice > button {
+  flex: none;
+  padding: 2px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+  font: 400 19px/1 system-ui, sans-serif;
+}
+.pl-notice > button:hover, .pl-notice > button:focus-visible {
+  background: #ffffff24;
+}
+
+/* The click is acknowledged immediately, even during a shared wait. */
+.pl-fare > .pl-rate[data-status='next'] {
+  color: #14558d;
+  background: #e1f1ff;
+  box-shadow: inset 0 0 0 1px #6eacd7;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pl-fare > .pl-rate:is([data-status='loading'], [data-status='shared']) {
+    background-image: linear-gradient(100deg, transparent 28%, #fff9 50%, transparent 72%);
+    background-size: 220% 100%;
+    animation: pl-progress 1.3s ease-in-out infinite;
+  }
+}
+@keyframes pl-progress {
+  from { background-position: 120% 0; }
+  to { background-position: -20% 0; }
 }

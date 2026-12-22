@@ -26,7 +26,10 @@ const award = (day: number) => `<tr>
   <td data-col-id="business">Not Available</td>
 </tr>`;
 
-async function setup() {
+async function setup(
+  requestAnimationFrame?: (callback: FrameRequestCallback) => number,
+  cancelAnimationFrame?: (id: number) => void,
+) {
   const { window, document } = parseHTML(
     '<html><body><table><tbody></tbody></table></body></html>',
   );
@@ -80,6 +83,8 @@ async function setup() {
     innerWidth: 1250,
     innerHeight: 800,
     MutationObserver: window.MutationObserver,
+    requestAnimationFrame,
+    cancelAnimationFrame,
     setTimeout,
     clearTimeout,
     setInterval() {},
@@ -89,6 +94,50 @@ async function setup() {
   await pause(20);
   return { document, body, rates, fire, messages, expires };
 }
+
+test('resorting cached rows restores prices and dots in one frame without dispatching a new lookup', async () => {
+  const frames: FrameRequestCallback[] = [];
+  const { body, rates, messages, fire, document } = await setup((fn) => frames.push(fn));
+  fire(mustFind(body, '.pl-rate'), 'click');
+  await pause(10);
+  assert.deepEqual(rates(), ['1.15¢/pt*', '…']);
+  const head = document.createElement('thead');
+  head.innerHTML = '<tr><th>Economy</th></tr>';
+  body.before(head);
+  mustFind(head, 'th').setAttribute('aria-sort', 'ascending');
+  body.innerHTML = award(10) + award(11);
+  await Promise.resolve();
+  mustFind(head, 'th').setAttribute('aria-sort', 'descending');
+  await Promise.resolve();
+  assert.equal(frames.length, 1);
+  frames.shift()?.(16);
+  assert.deepEqual(rates(), ['…', '1.15¢/pt*']);
+  await Promise.resolve();
+  assert.equal(frames.length, 0, 'our own badges must not schedule another frame');
+  assert.equal(messages.length, 1);
+});
+
+test('switching tabs picks up a pending redraw even when Chrome stops delivering frames', async () => {
+  const frames = new Set<number>();
+  const { body, document, rates } = await setup(
+    () => {
+      frames.add(1);
+      return 1;
+    },
+    (id) => frames.delete(id),
+  );
+  body.innerHTML = award(12).replace('data-col-id="date"', '');
+  mustFind(body, 'td').setAttribute('data-col-id', 'date');
+  await Promise.resolve();
+  assert.equal(frames.size, 1);
+  assert.deepEqual(rates(), []);
+  Object.assign(document, { hidden: true });
+  document.hasFocus = () => false;
+  assert.ok(document.defaultView);
+  document.dispatchEvent(new document.defaultView.Event('visibilitychange'));
+  assert.equal(frames.size, 0);
+  assert.deepEqual(rates(), ['…']);
+});
 
 async function showTooltip(host: HTMLElement) {
   const tip = host.ownerDocument.createElement('div');
@@ -102,8 +151,9 @@ async function showTooltip(host: HTMLElement) {
 
 test('redraw and hover do not force lookups, a trusted click checks the current row and applies its live fee', async () => {
   const { body, rates, fire, messages } = await setup();
-  assert.deepEqual(rates(), ['', '']);
+  assert.deepEqual(rates(), ['…', '…']);
   assert.equal(body.querySelectorAll('.pl-rate[data-status="queued"]').length, 2);
+  assert.equal(body.querySelector('[data-col-id="business"] .pl-rate'), null);
   body.innerHTML = award(10) + award(11);
   await pause(180);
   const chip = mustFind(body, '.pl-rate');
@@ -122,10 +172,10 @@ test('redraw and hover do not force lookups, a trusted click checks the current 
     { ...q },
     { from: 'LGA', to: 'MIA', date: '2027-02-10', cabin: 'economy', stops: 0 },
   );
-  assert.deepEqual(rates(), ['1.15¢/pt*', '']);
+  assert.deepEqual(rates(), ['1.15¢/pt*', '…']);
 
   const tip = await showTooltip(mustFind(body, 'button'));
-  assert.deepEqual(rates(), ['1.10¢/pt', '']);
+  assert.deepEqual(rates(), ['1.10¢/pt', '…']);
   const summary = mustFind(tip, '.pl-summary').textContent ?? '';
   assert.match(summary, /\$132/);
   assert.match(summary, /American/);
@@ -136,7 +186,7 @@ test('redraw and hover do not force lookups, a trusted click checks the current 
   await pause(1000);
   fire(second, 'pointerleave');
   assert.equal(messages.length, 1, 'hover only shows the breakdown and never starts a lookup');
-  assert.equal(rates()[1], '');
+  assert.equal(rates()[1], '…');
 });
 
 test('priced chip, native tooltip and Shift+Enter open only the current comparison', async () => {
@@ -213,4 +263,21 @@ test('floating cash price remains clickable while moving the pointer off the awa
   fire(floating, 'pointerleave');
   await pause(350);
   assert.equal(document.querySelector('.pl-float'), null);
+});
+
+test('opening or updating a fee tooltip never rescans other award rows', async (t) => {
+  const frames: FrameRequestCallback[] = [];
+  const { body, fire, rates, document } = await setup((fn) => frames.push(fn));
+  fire(mustFind(body, '.pl-rate'), 'click');
+  await pause(25);
+  const scans = t.mock.method(document, 'querySelectorAll');
+  const tip = await showTooltip(mustFind(body, 'button'));
+  assert.deepEqual(rates(), ['1.10¢/pt', '…']);
+  mustFind(tip, '.simple-tooltip__row span:nth-child(2)').textContent = '+ $17.00 USD';
+  await pause(50);
+  assert.deepEqual(rates(), ['1.00¢/pt', '…']);
+  assert.equal(frames.length, 0);
+  assert.ok(
+    scans.mock.calls.every((call) => !String(call.arguments[0]).includes('cabin-price-badge')),
+  );
 });

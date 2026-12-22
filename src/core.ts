@@ -1,4 +1,19 @@
-import type { Cabin, Query } from './types.ts';
+import type { Cabin, Query, Trigger } from './types.ts';
+
+export const priceLifetimeMs = 10 * 60_000;
+export const lookupSpacingMs = 500;
+export const incompleteRetryMs = 1_250;
+export const maxLookups = 2;
+
+// A wider search may price a narrower stop limit. Let it finish before starting another.
+export function sameMarket(a: Query, b: Query) {
+  return a.from === b.from && a.to === b.to && a.date === b.date && a.cabin === b.cabin;
+}
+
+export const lookupWindowMs = /* @__PURE__ */ Object.freeze({
+  visible: 15_000,
+  click: 26_000,
+} satisfies Record<Trigger, number>);
 
 export const cabins = Object.freeze({
   economy: 'Economy',
@@ -73,30 +88,16 @@ export function valid(value: unknown): value is Query {
 export function key(q: Query) {
   return [q.from, q.to, q.date, q.cabin, q.stops].join('/');
 }
-export function googleURL(q: Query, usePicker = true) {
-  if (!valid(q)) throw new Error('Missing flight details');
-  const url = new URL('https://www.google.com/travel/flights');
-  // "up to 1 stop" can send Google Flights to an empty round-trip form.
-  // Enforce every stop ceiling on each result before ranking it in fares.ts.
-  const limit = q.stops === 0 ? ' nonstop' : '';
-  // The two-word cabin can leave Google on a blank form. Use its cabin
-  // picker on the results page before reading any premium comparisons.
-  const cabin = usePicker && q.cabin === 'premium' ? cabins.economy : cabins[q.cabin];
-  url.searchParams.set(
-    'q',
-    'One way flights from ' + q.from + ' to ' + q.to + ' on ' + q.date + ' ' + cabin + limit,
-  );
-  url.searchParams.set('curr', 'USD');
-  url.searchParams.set('gl', 'US');
-  url.searchParams.set('hl', 'en');
-  return url.href;
-}
-export const money = (n: number) =>
-  n.toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: Number.isInteger(n) ? 0 : 2,
-    maximumFractionDigits: 2,
-  });
+// Repainting a large table should not construct a new Intl formatter per cell.
+const currencies = /* @__PURE__ */ [0, 2].map(
+  (minimumFractionDigits) =>
+    new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: 'USD',
+      minimumFractionDigits,
+      maximumFractionDigits: 2,
+    }),
+);
+export const money = (n: number) => currencies[Number.isInteger(n) ? 0 : 1]!.format(n);
 export const cpp = (cash: number, fees: number | null | undefined, pts: number) =>
   (Math.round(cash * 100) - Math.round((fees ?? 0) * 100)) / pts;

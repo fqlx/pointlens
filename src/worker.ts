@@ -1,381 +1,509 @@
+import { activePause, type PauseReason, type SearchPause } from './pause.ts';
 import type { BrowserTab, Sender } from './browser.d.ts';
 import * as P from './core.ts';
-import { checkBuild, restartingExtension } from './reload.ts';
-import type {
-  Query,
-  Offer,
-  Choice,
-  SearchJob,
-  Trigger,
-  Quote,
-  LookupResult,
-  LookupError,
-} from './types.ts';
+import { checkBuild, holdLookups, localBuild, validId } from './reload.ts';
+import { bookingBase, search, type Match, type SearchResult } from './search.ts';
+import { validGroup } from './group.ts';
+import { pace, paceKeys } from './pace.ts';
+import type { LookupResult, Offer, Query, Quote, Trigger, Verification } from './types.ts';
 
-type PriceKey = `price:${string}`;
-type CachedQuote = Quote & { link?: string | undefined };
-type JobResult = CachedQuote | Extract<LookupResult, { error: LookupError }>;
-type Selected = Omit<Choice, 'rank'>;
-interface Job extends SearchJob {
-  key: PriceKey;
-  trigger: Trigger;
-  tab: number;
-  owner: number;
-  search?: string | undefined;
-}
-interface SessionState {
-  job?: Job;
-  pause?: number;
-  lastOpen?: number;
-  [key: PriceKey]: CachedQuote | undefined;
-}
+type CachedQuote = Quote & { link: string };
 type Reply = (
   response:
     | LookupResult
-    | Job
+    | { error: 'expired' | 'inactive' }
+    | Verification
     | { ok: true }
     | { reloading: boolean }
-    | { quotes: Record<string, Quote> }
+    | { quotes: Record<string, Quote>; until?: number; reason?: PauseReason }
     | null,
 ) => void;
-type Interruption = 'cancelled' | 'closed';
-interface ManagedTab {
-  tab: number;
-  token: string;
+interface Job {
+  q: Query;
+  group: Query[];
+  started: number;
+  nextStart: number;
+  trigger: Trigger;
+  owner: number;
+  documentId: string;
+  requestId: number;
+  controller: AbortController;
+  deadline: ReturnType<typeof setTimeout>;
   reply: Reply;
-  interrupted?: Interruption;
 }
-
+interface Watch extends Verification {
+  owner: number;
+  source: string;
+  documentId?: string;
+  expires: number;
+  link: string;
+}
 const session = chrome.storage.session;
-const readSession = (keys: string | string[]) => session.get(keys) as Promise<SessionState>;
-const current = async () => (await readSession('job')).job;
-const priceKey = (q: Query): PriceKey => `price:${P.key(q)}`;
-const seats = (url?: string) => /^https:\/\/(?:www\.)?seats\.aero\//.test(url ?? '');
-const flight = (url: unknown): url is string =>
-  typeof url === 'string' && /^https:\/\/www\.google\.com\/travel\/flights(?:\/|[?#]|$)/.test(url);
-const record = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-const isTrigger = (value: unknown): value is Trigger => value === 'visible' || value === 'click';
-
+const jobs = new Set<Job>();
+let waitingTab: number | undefined;
+const watches = new Map<number, Watch>();
+// Remember only unanswered keys that a live Seats document requested. A
+// second tab waiting on the global clock can render those prices immediately.
+interface Listener {
+  documentId: string;
+  keys: Set<string>;
+  until: number;
+}
+const listeners = new Map<number, Listener>();
+function watchPrices(
+  id: number,
+  documentId: string | undefined,
+  queries: Query[],
+  data: Record<string, unknown>,
+) {
+  if (!documentId) return;
+  const old = listeners.get(id);
+  const keys = old?.documentId === documentId ? old.keys : new Set<string>();
+  for (const q of queries) {
+    const key = P.key(q);
+    if (fresh(data[priceKey(q)])) keys.delete(key);
+    else keys.add(key);
+  }
+  if (keys.size)
+    listeners.set(id, {
+      documentId,
+      keys: new Set([...keys].slice(-128)),
+      until: Date.now() + 5 * 60_000,
+    });
+  else listeners.delete(id);
+}
+function publishPrices(job: Job, quotes: Record<string, Quote>) {
+  for (const [id, listener] of listeners) {
+    if (listener.until <= Date.now()) {
+      listeners.delete(id);
+      continue;
+    }
+    const keys = Object.keys(quotes).filter((key) => listener.keys.delete(key));
+    if (!listener.keys.size) listeners.delete(id);
+    if (!keys.length || (id === job.owner && job.documentId === listener.documentId)) continue;
+    void chrome.tabs
+      .sendMessage(id, { type: 'pricesReady', keys }, { documentId: listener.documentId })
+      .catch(() => {});
+  }
+}
+const priceKey = (q: Query) => 'price:' + P.key(q);
+const isSeats = (url?: string) => /^https:\/\/(?:www\.)?seats\.aero\//.test(url ?? '');
+const record = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+const publicQuote = ({ offer, expires }: Quote): Quote => ({ offer, expires });
+let recentPause: SearchPause | undefined;
+function currentPause(sessionUntil: unknown, local: unknown) {
+  const pause =
+    activePause(recentPause) ?? activePause(local) ?? activePause({ until: sessionUntil });
+  recentPause = pause;
+  return pause;
+}
 let lock = Promise.resolve();
-let timer: ReturnType<typeof setTimeout> | undefined;
-function ordered(fn: () => Promise<void>): Promise<void> {
+// Only admission and commit hold the lock. The HTTP request never blocks
+// another market, a local cache read, or a cancellation.
+function ordered(fn: () => Promise<void>) {
   const run = lock.then(fn);
   lock = run.catch(() => {});
   return run;
 }
-
-// Release synchronously even if the event is queued behind storage or tabs.get().
-let managed: ManagedTab | undefined;
-function release(tab: number, error: Interruption): void {
-  if (managed?.tab === tab) managed.interrupted = error;
-}
-
-// Only the worker retains the itinerary URL. Seats gets the quote's expiry.
-function itinerary(url: unknown): string | undefined {
-  if (!flight(url)) return;
-  try {
-    const page = new URL(url);
-    if (
-      !/^\/travel\/flights\/(booking|search)\/?$/.test(page.pathname) ||
-      !page.searchParams.get('tfs')
+function fresh(value: unknown): value is CachedQuote {
+  return (
+    record(value) &&
+    record(value.offer) &&
+    typeof value.expires === 'number' &&
+    value.expires > Date.now() &&
+    typeof value.link === 'string' &&
+    /^https:\/\/www\.google\.com\/travel\/flights\/booking\?tfs=[\w-]{10,3000}&curr=USD&gl=US&hl=en$/.test(
+      value.link,
     )
-      return;
-    const link = new URL(page.origin + page.pathname);
-    for (const key of ['tfs', 'tfu', 'tft']) {
-      const value = page.searchParams.get(key);
-      if (value) link.searchParams.set(key, value);
-    }
-    link.searchParams.set('curr', 'USD');
-    link.searchParams.set('gl', 'US');
-    link.searchParams.set('hl', 'en');
-    return link.href;
-  } catch {
-    return;
-  }
+  );
 }
 
-const publicQuote = ({ offer, expires }: Quote): Quote => ({ offer, expires });
-
-function fresh(quote?: CachedQuote) {
-  return quote?.offer && quote.expires > Date.now() ? quote : undefined;
-}
-
-async function readQuotes(queries: Query[], extra: string[] = []): Promise<SessionState> {
-  // Positive stop limits share the same Flights search. A winner from a wider
-  // search still wins a narrower one if it qualifies. Nonstop is a separate search.
-  const requests = queries.map((q) => {
+// Only a search with the same or a wider limit can answer a narrower
+// query. Keep the original expiry and exact pinned itinerary on every alias.
+async function readQuotes(queries: Query[], extra: string[] = []) {
+  const keys = new Set(extra);
+  for (const q of queries)
+    for (let stops = q.stops; stops <= 5; stops++) keys.add(priceKey({ ...q, stops }));
+  const data = await session.get([...keys]);
+  const aliases: Record<string, CachedQuote> = {};
+  for (const q of queries) {
     const key = priceKey(q);
-    const wider: PriceKey[] = [];
-    if (q.stops > 0) {
-      for (let stops = q.stops + 1; stops <= 5; stops++) wider.push(priceKey({ ...q, stops }));
-    }
-    return { key, wider, limit: q.stops };
-  });
-  const keys = new Set(requests.flatMap(({ key, wider }) => [key, ...wider]));
-  const data = await readSession([...keys, ...extra]);
-  const aliases: Record<PriceKey, CachedQuote> = {};
-  for (const { key, wider, limit } of requests) {
     if (fresh(data[key])) continue;
-    for (const candidate of wider) {
-      const quote = fresh(data[candidate]);
-      if (quote && quote.offer.stops <= limit && quote.expires > (aliases[key]?.expires ?? 0))
-        aliases[key] = quote;
+    for (let stops = q.stops + 1; stops <= 5; stops++) {
+      const candidate = data[priceKey({ ...q, stops })];
+      if (!fresh(candidate) || candidate.offer.stops > q.stops) continue;
+      const prev = aliases[key];
+      if (!prev || candidate.expires > prev.expires) aliases[key] = candidate;
     }
   }
-  // Keep the original expiry and itinerary link for openComparison under the new key.
   if (Object.keys(aliases).length) await session.set(aliases);
   return { ...data, ...aliases };
 }
 
+async function store(matches: Match[], started: number) {
+  const now = Date.now();
+  const prices: Record<string, CachedQuote> = {};
+  for (const { q, result } of matches) {
+    let ceiling = q.stops;
+    for (const winner of [result, ...result.narrower]) {
+      const quote = { offer: winner.offer, link: winner.link, expires: now + P.priceLifetimeMs };
+      for (; ceiling >= quote.offer.stops; ceiling--)
+        prices[priceKey({ ...q, stops: ceiling })] = quote;
+    }
+  }
+  const keys = Object.keys(prices);
+  const existing = await session.get(['lastSuccess', 'nextPrune', ...keys]);
+  const quotes: Record<string, Quote> = {};
+  for (const key of keys) {
+    // Retain a fresh individual or confirmed price, including its original
+    // expiry, even if it arrived while this grouped request was in flight.
+    const prev = existing[key];
+    quotes[key.slice('price:'.length)] = publicQuote(fresh(prev) ? prev : prices[key]!);
+    if (fresh(prev)) delete prices[key];
+  }
+  const { nextPrune } = existing;
+  const prune = typeof nextPrune !== 'number' || nextPrune <= now;
+  if (prune) {
+    const data = await session.get(null);
+    const stale = Object.keys(data).filter((k) => k.startsWith('price:') && !fresh(data[k]));
+    if (stale.length) await session.remove(stale);
+  }
+  await session.set({
+    ...prices,
+    // A slower first reply must not undo a more recent result.
+    lastSuccess: Math.max(started, Number(existing.lastSuccess) || 0),
+    ...(prune ? { nextPrune: now + P.priceLifetimeMs } : {}),
+  });
+  return quotes;
+}
+
+function cancel(job: Job, reason: LookupResult = { error: 'cleared' }) {
+  if (!jobs.delete(job)) return;
+  clearTimeout(job.deadline);
+  job.controller.abort();
+  job.reply(reason);
+}
+
+async function finish(job: Job, result: SearchResult) {
+  // A clear, a replaced search or a tab closing may have won the race.
+  if (!jobs.delete(job)) return;
+  clearTimeout(job.deadline);
+  if (result.error === 'blocked') {
+    const now = Date.now();
+    const reason = result.reason ?? 'unknown';
+    const until = Math.max(now + 15 * 60_000, result.retryAfter ?? 0);
+    recentPause = { until, reason };
+    for (const other of jobs) cancel(other, { error: 'blocked', until, reason });
+    await Promise.allSettled([
+      session.set({ pause: until }),
+      chrome.storage.local.set({ searchPause: recentPause }),
+    ]);
+    return job.reply({ error: 'blocked', until, reason });
+  }
+  const matches = [...(result.matches ?? [])];
+  if (result.offer) matches.push({ q: job.q, result });
+  const noFare = result.error === 'no-match' || result.error === 'no-results';
+  // A complete page with no qualifying flight is still a healthy response.
+  const quotes = matches.length || noFare ? await store(matches, job.started) : {};
+  if (result.error && result.incomplete && (await session.get('lastOpen')).lastOpen === job.started)
+    await session.set({ lastPartial: job.started });
+  if (matches.length) publishPrices(job, quotes);
+  const primary = quotes[P.key(job.q)];
+  const timing = matches.length || noFare ? { nextStart: job.nextStart } : {};
+  if (primary) return job.reply({ ...primary, ...(job.group.length ? { quotes } : {}), ...timing });
+  if (job.group.length && noFare) return job.reply({ error: 'individual', quotes, ...timing });
+  return job.reply({ error: result.error ?? 'unavailable' });
+}
+
+async function lookup(
+  q: Query,
+  candidates: Query[],
+  trigger: Trigger,
+  tab: BrowserTab & { id: number },
+  documentId: string,
+  requestId: number,
+  reply: Reply,
+) {
+  const [data, config] = await Promise.all([
+    readQuotes([q, ...candidates], ['pause', ...paceKeys]),
+    chrome.storage.local.get('searchPause'),
+  ]);
+  watchPrices(tab.id, documentId, [q, ...candidates], data);
+  const cached = data[priceKey(q)];
+  if (fresh(cached)) return reply(publicQuote(cached));
+  const now = Date.now();
+  const pause = currentPause(data.pause, config.searchPause);
+  if (pause) return reply({ error: 'blocked', ...pause });
+  if (__POINTLENS_DEV__ && holdLookups()) return reply({ error: 'busy', waitMs: 1500 });
+  const { searchPause } = config;
+  const recovering =
+    record(searchPause) &&
+    typeof searchPause.until === 'number' &&
+    searchPause.until + 30 * 60_000 > now;
+  const { waitMs, nextSlot, nextStart } = pace(
+    data,
+    recovering,
+    now,
+    [...jobs].map((job) => job.started),
+  );
+  if (waitMs > 0) {
+    waitingTab ??= tab.id;
+    return reply({ error: 'busy', waitMs, nextStart: now + waitMs });
+  }
+  if (jobs.size >= P.maxLookups) return reply({ error: 'busy', waitMs: 900 });
+  const activeMarket = (route: Query) =>
+    [...jobs].some(
+      (other) =>
+        P.sameMarket(route, other.q) || other.group.some((related) => P.sameMarket(route, related)),
+    );
+  if (activeMarket(q)) return reply({ error: 'busy', marketBusy: true, waitMs: 900 });
+  // Tabs often wake at the same deadline. Give the first waiter one brief
+  // head start so a fast tab cannot repeatedly claim every opening.
+  const first = waitingTab;
+  waitingTab = undefined;
+  if (trigger === 'visible' && first !== undefined && first !== tab.id && listeners.has(first))
+    return reply({ error: 'busy', waitMs: 200 });
+  const group = candidates.filter((r) => !activeMarket(r) && !fresh(data[priceKey(r)]));
+  await session.set({ previousOpen: data.lastOpen ?? 0, lastOpen: now, nextSlot });
+  const controller = new AbortController();
+  const deadline = setTimeout(
+    () => void ordered(async () => cancel(job, { error: 'timeout' })),
+    P.lookupWindowMs[trigger],
+  );
+  const job: Job = {
+    q,
+    group,
+    started: now,
+    nextStart,
+    trigger,
+    owner: tab.id,
+    documentId,
+    requestId,
+    controller,
+    deadline,
+    reply,
+  };
+  jobs.add(job);
+  void search(q, controller.signal, group)
+    .then((result) => ordered(() => finish(job, result)))
+    .catch(() => {
+      if (jobs.has(job)) cancel(job, { error: 'failed' });
+      else reply({ error: 'failed' });
+    });
+}
+
+function retireExpired() {
+  for (const [tab, watch] of watches) if (watch.until <= Date.now()) watches.delete(tab);
+}
+
+// This is the sole tab creation path. A trusted price click opens a normal
+// user-owned page. PointLens never clicks on, navigates or closes that tab.
 async function openComparison(
   q: Query,
   expires: unknown,
-  tab: BrowserTab,
+  tab: BrowserTab & { id: number },
+  source: string,
   reply: Reply,
-): Promise<void> {
-  if (!tab.active || tab.id === undefined) return reply({ error: 'invalid' });
+) {
+  if (!tab.active) return reply({ error: 'inactive' });
   const key = priceKey(q);
-  const cached = (await readSession(key))[key];
-  if (!cached?.offer || cached.expires !== expires || !(cached.expires > Date.now()))
-    return reply({ error: 'expired' });
-  const url = cached.link ? itinerary(cached.link) : P.googleURL(q, false);
-  if (!url) return reply({ error: 'missing' });
-  await chrome.tabs.create({ active: true, windowId: tab.windowId, openerTabId: tab.id, url });
+  const cached = (await session.get(key))[key];
+  if (!fresh(cached) || cached.expires !== expires) return reply({ error: 'expired' });
+  const owner = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!owner?.active) return reply({ error: 'inactive' });
+  const opened = await chrome.tabs.create({
+    active: true,
+    windowId: owner.windowId,
+    openerTabId: tab.id,
+    url: cached.link,
+  });
+  if (cached.offer.estimated && opened.id !== undefined && opened.id !== tab.id) {
+    const { time, stops, seller } = cached.offer;
+    retireExpired();
+    watches.set(opened.id, {
+      owner: tab.id,
+      source,
+      token: crypto.randomUUID(),
+      q,
+      choice: {
+        carrier: seller,
+        time,
+        stops,
+        ...(cached.offer.fare === 'Domestic First' ? { domesticFirst: true } : {}),
+      },
+      until: Math.min(cached.expires, Date.now() + 30_000),
+      expires: cached.expires,
+      link: cached.link,
+    });
+  }
   reply({ ok: true });
 }
 
-async function finish(job: Job, result: JobResult, leaveOpen = false): Promise<void> {
-  if ((await current())?.token !== job.token) return;
-  clearTimeout(timer);
-  await session.remove('job');
-  chrome.alarms.clear('lookup-timeout').catch(() => {});
-
-  const owner = managed?.token === job.token && managed.tab === job.tab ? managed : undefined;
-  const tab =
-    !leaveOpen && owner && !owner.interrupted && job.tab !== job.owner
-      ? await chrome.tabs.get(job.tab).catch(() => null)
-      : null;
-  if (owner) managed = undefined;
-  if (owner?.interrupted) result = { error: owner.interrupted };
-  else if (tab?.active || tab?.pinned) result = { error: 'cancelled' };
-  else if (tab && (flight(tab.url) || (!tab.url && result.error !== 'blocked')))
-    await chrome.tabs.remove(job.tab).catch(() => {});
-
-  if (result.offer) {
-    await session.set({ [job.key]: result });
-    owner?.reply(publicQuote(result));
-  } else {
-    if (result.error === 'blocked') {
-      result.until = Date.now() + 15 * 60_000;
-      await session.set({ pause: result.until });
-    }
-    owner?.reply(result);
-  }
-}
-
-// A silent tab may have redirected to verification outside our site access.
-// An explicit timeout from Flights is just one unavailable fare.
-const silentTimeout = (job: Job) =>
-  finish(job, { error: job.trigger === 'visible' ? 'blocked' : 'timeout' });
-
-async function lookup(q: Query, trigger: Trigger, sourceId: number, reply: Reply): Promise<void> {
-  if (__POINTLENS_DEV__ && restartingExtension()) return reply({ error: 'busy', waitMs: 1500 });
-  const key = priceKey(q);
-  const data = await readQuotes([q], ['pause', 'lastOpen', 'job']);
-  const cached = fresh(data[key]);
-  if (cached) return reply(publicQuote(cached));
-  if (data.pause && data.pause > Date.now()) return reply({ error: 'blocked', until: data.pause });
-  if (data.job) return reply({ error: 'busy', waitMs: 1200 });
-  const waitMs = (data.lastOpen ?? 0) + 2500 - Date.now();
-  if (waitMs > 0) return reply({ error: 'busy', waitMs });
-
-  // If the user switched tabs before the search started, leave the visible row
-  // queued until Seats regains focus.
-  const owner = await chrome.tabs.get(sourceId);
-  if (!owner.active)
-    return reply(trigger === 'visible' ? { error: 'busy', waitMs: 400 } : { error: 'inactive' });
-
-  // The queue holds early identification requests until the job is recorded.
-  const tab = await chrome.tabs.create({
-    active: false,
-    windowId: owner.windowId,
-    openerTabId: sourceId,
-    url: P.googleURL(q),
-  });
-  if (tab.id === undefined) return reply({ error: 'failed' });
-  if (tab.active || tab.pinned || tab.id === sourceId) return reply({ error: 'cancelled' });
-  const job: Job = {
-    q,
-    key,
-    trigger,
-    tab: tab.id,
-    owner: sourceId,
-    until: Date.now() + (trigger === 'visible' ? 15_000 : 26_000),
-    token: crypto.randomUUID(),
-  };
-  managed = { tab: job.tab, token: job.token, reply };
-  try {
-    await session.set({ job, lastOpen: Date.now() });
-    if (managed.interrupted) return finish(job, { error: managed.interrupted }, true);
-    timer = setTimeout(
-      () => ordered(() => silentTimeout(job)),
-      Math.max(0, job.until - Date.now()),
-    );
-    chrome.alarms.create('lookup-timeout', { when: job.until });
-  } catch {
-    if ((await current().catch(() => null))?.token === job.token)
-      return finish(job, { error: 'failed' });
-    // Never close a tab the user might now own if storage failed before save.
-    managed = undefined;
-    reply({ error: 'failed' });
-  }
-}
-
-function selection(value: unknown, q: Query): Selected | undefined {
+function directOffer(value: unknown, watch: Watch): Offer | undefined {
   if (!record(value)) return;
-  const { time, stops, carrier } = value;
+  const { cash, seller, fare, time, stops } = value;
   if (
-    typeof time !== 'string' ||
-    !/^\d{1,2}:\d\d [AP]M$/.test(time) ||
-    typeof stops !== 'number' ||
-    !Number.isInteger(stops) ||
-    stops < 0 ||
-    stops > q.stops ||
-    typeof carrier !== 'string' ||
-    carrier.length > 100
-  )
-    return;
-  return { time, stops, carrier, firstClass: q.cabin === 'business' && value.firstClass === true };
-}
-
-function selectedOffer(value: unknown, choice?: Selected): Offer | undefined {
-  if (!choice || !record(value)) return;
-  const { time, stops, cash, seller, fare } = value;
-  if (
-    time !== choice.time ||
-    stops !== choice.stops ||
     typeof cash !== 'number' ||
     !Number.isFinite(cash) ||
     cash <= 0 ||
     cash >= 1e6 ||
-    typeof seller !== 'string' ||
-    !seller ||
-    seller.length > 65 ||
     typeof fare !== 'string' ||
-    fare.length > 80
+    fare.length > 80 ||
+    (watch.choice.domesticFirst && fare !== 'Domestic First') ||
+    typeof seller !== 'string' ||
+    seller.toLowerCase() !== watch.choice.carrier.toLowerCase() ||
+    time !== watch.choice.time ||
+    stops !== watch.choice.stops
   )
     return;
-  return { cash, seller, fare, time: choice.time, stops: choice.stops };
+  return { cash, seller, fare, time, stops };
 }
 
-async function handle(msg: Record<string, unknown>, sender: Sender, reply: Reply): Promise<void> {
-  if (msg.type === 'cached') {
+async function booking(msg: Record<string, unknown>, sender: Sender, reply: Reply) {
+  const id = sender.tab?.id;
+  if (id === undefined || !sender.documentId) return reply(null);
+  retireExpired();
+  const watch = watches.get(id);
+  if (
+    !watch ||
+    watch.link !== sender.url ||
+    (watch.documentId && watch.documentId !== sender.documentId)
+  )
+    return reply(null);
+  const { token, q, choice, until } = watch;
+  if (msg.type === 'identify') {
+    watch.documentId = sender.documentId;
+    return reply({ token, q, choice, until });
+  }
+  if (msg.type !== 'confirm' || msg.token !== token || watch.documentId !== sender.documentId)
+    return reply(null);
+  const offer = directOffer(msg.offer, watch);
+  if (!offer) return reply(null);
+  watches.delete(id);
+  const keys = Array.from({ length: 6 }, (_, stops) => priceKey({ ...q, stops }));
+  const data = await session.get(keys);
+  const quote: CachedQuote = { offer, expires: Date.now() + P.priceLifetimeMs, link: watch.link };
+  const updates: Record<string, CachedQuote> = {};
+  for (const key of keys) {
+    const candidate = data[key];
     if (
-      !seats(sender.url) ||
-      !sender.tab?.active ||
-      sender.tab.id === undefined ||
-      !Array.isArray(msg.queries) ||
-      msg.queries.length > 64
+      fresh(candidate) &&
+      candidate.offer.estimated &&
+      candidate.link === watch.link &&
+      candidate.expires === watch.expires
     )
-      return reply(null);
+      updates[key] = quote;
+  }
+  if (!updates[priceKey(q)]) return reply(null);
+  await session.set(updates);
+  void chrome.tabs
+    .sendMessage(
+      watch.owner,
+      { type: 'confirmed', q, previous: watch.expires, quote: publicQuote(quote) },
+      { documentId: watch.source },
+    )
+    .catch(() => {});
+  reply({ ok: true });
+}
+
+async function clearPrices(reply: Reply) {
+  for (const job of jobs) cancel(job);
+  watches.clear();
+  listeners.clear();
+  waitingTab = undefined;
+  const keys = Object.keys(await session.get(null)).filter((k) => k.startsWith('price:'));
+  if (keys.length) await session.remove(keys);
+  await chrome.storage.local.set({ cleared: Date.now() });
+  reply({ ok: true });
+}
+
+async function handle(msg: Record<string, unknown>, sender: Sender, reply: Reply) {
+  if (sender.url === chrome.runtime.getURL('popup.html'))
+    return msg.type === 'clear' ? clearPrices(reply) : reply(null);
+  if (sender.url?.startsWith(bookingBase + '?')) return booking(msg, sender, reply);
+  const id = sender.tab?.id;
+  if (!isSeats(sender.url) || !sender.tab || id === undefined) return reply(null);
+  if (__POINTLENS_DEV__ && msg.type === 'checkBuild') {
+    if (!sender.tab.active) return reply(null);
+    const contentId = msg.id;
+    if (!validId(contentId) || chrome.runtime.getManifest().update_url)
+      return reply({ reloading: false });
+    // A cloud-backed build file can be slow. Let checks and cache hits pass
+    // while it loads, then sample the current jobs when deciding to reload.
+    void localBuild()
+      .then((id) =>
+        ordered(async () => reply({ reloading: await checkBuild(contentId, id, jobs.size > 0) })),
+      )
+      .catch(() => reply({ reloading: false }));
+    return;
+  }
+  if (msg.type === 'cached') {
+    if (!Array.isArray(msg.queries) || msg.queries.length > 64) return reply(null);
     const queries: unknown[] = [...msg.queries];
     if (!queries.every(P.valid)) return reply(null);
     const quotes: Record<string, Quote> = {};
-    if (queries.length) {
-      const data = await readQuotes(queries);
-      for (const q of queries) {
-        const cached = fresh(data[priceKey(q)]);
-        if (cached) quotes[P.key(q)] = publicQuote(cached);
-      }
+    const [data, config] = await Promise.all([
+      readQuotes(queries, ['pause']),
+      chrome.storage.local.get('searchPause'),
+    ]);
+    watchPrices(id, sender.documentId, queries, data);
+    for (const q of queries) {
+      const hit = data[priceKey(q)];
+      if (fresh(hit)) quotes[P.key(q)] = publicQuote(hit);
     }
-    return reply({ quotes });
+    return reply({ quotes, ...currentPause(data.pause, config.searchPause) });
   }
-  if (__POINTLENS_DEV__ && msg.type === 'checkBuild') {
-    if (!seats(sender.url) || !sender.tab?.active || sender.tab.id === undefined)
-      return reply(null);
-    return reply({ reloading: await checkBuild(msg.id) });
-  }
-  if (seats(sender.url) && sender.tab && (msg.type === 'lookup' || msg.type === 'openComparison')) {
-    if (!P.valid(msg.q) || sender.tab.id === undefined) return reply({ error: 'invalid' });
-    const { from, to, date, cabin, stops } = msg.q;
-    const q = { from, to, date, cabin, stops };
-    if (msg.type === 'openComparison') return openComparison(q, msg.expires, sender.tab, reply);
-    if (!isTrigger(msg.trigger)) return reply({ error: 'invalid' });
-    return lookup(q, msg.trigger, sender.tab.id, reply);
-  }
-
-  const job = await current();
-  if (sender.url === chrome.runtime.getURL('popup.html') && msg.type === 'clear') {
-    if (job) await finish(job, { error: 'cleared' });
-    const keys = Object.keys(await session.get(null)).filter((k) => k.startsWith('price:'));
-    await session.remove(keys);
-    await chrome.storage.local.set({ cleared: Date.now() });
-    return reply({ ok: true });
-  }
-  if (!job || !flight(sender.url) || sender.tab?.id !== job.tab || job.until < Date.now())
-    return reply(null);
-  if (sender.tab.active) {
-    await finish(job, { error: 'cancelled' }, true);
+  if (!sender.documentId) return reply(null);
+  if (msg.type === 'supersede') {
+    const job = [...jobs].at(-1);
+    if (
+      jobs.size === P.maxLookups &&
+      job?.trigger === 'visible' &&
+      job.owner === id &&
+      job.documentId === sender.documentId &&
+      job.requestId === msg.requestId
+    )
+      cancel(job);
     return reply(null);
   }
-  if (msg.type === 'identify') return reply(job);
-  if (msg.token !== job.token) return reply(null);
-  if (msg.type === 'select' && !job.choice) {
-    const choice = selection(msg.choice, job.q);
-    if (!choice) return reply(null);
-    const search = itinerary(msg.page) ?? itinerary(sender.url);
-    await session.set({ job: { ...job, search, choice } });
-    return reply({ ok: true });
-  }
-  if (msg.type === 'result') {
-    const offer = selectedOffer(msg.offer, job.choice);
-    const error =
-      msg.error === 'blocked' || msg.error === 'timeout' || msg.error === 'cancelled'
-        ? msg.error
-        : 'unknown';
-    const link = itinerary(msg.page) ?? itinerary(sender.url) ?? job.search;
-    await finish(
-      job,
-      offer ? { offer, link, expires: Date.now() + 900_000 } : { error },
-      error === 'cancelled',
-    );
-    return reply({ ok: true });
-  }
-  reply(null);
+  if (msg.type !== 'lookup' && msg.type !== 'openComparison') return reply(null);
+  if (!P.valid(msg.q)) return reply({ error: 'invalid' });
+  const { from, to, cabin, date, stops } = msg.q;
+  const q = { from, to, cabin, date, stops };
+  const tab = { ...sender.tab, id };
+  if (msg.type === 'openComparison')
+    return openComparison(q, msg.expires, tab, sender.documentId, reply);
+  if (
+    (msg.trigger !== 'visible' && msg.trigger !== 'click') ||
+    typeof msg.requestId !== 'number' ||
+    !Number.isSafeInteger(msg.requestId) ||
+    msg.requestId <= 0
+  )
+    return reply({ error: 'invalid' });
+  const group = msg.group === undefined ? [] : msg.group;
+  if (!validGroup(q, group) || (msg.trigger === 'click' && group.length))
+    return reply({ error: 'invalid' });
+  const routes = group.map(({ from, to, cabin, date, stops }) => ({
+    from,
+    to,
+    cabin,
+    date,
+    stops,
+  }));
+  return lookup(q, routes, msg.trigger, tab, sender.documentId, msg.requestId, reply);
 }
 
 chrome.runtime.onMessage.addListener((msg: unknown, sender, reply: Reply) => {
-  if (sender.id !== chrome.runtime.id || (sender.frameId ?? 0) > 0 || !record(msg)) return false;
-  if (
-    flight(sender.url) &&
-    sender.tab?.id !== undefined &&
-    (sender.tab.active ||
-      (msg.type === 'result' && msg.error === 'cancelled' && msg.token === managed?.token))
-  )
-    release(sender.tab.id, 'cancelled');
-  ordered(() => handle(msg, sender, reply)).catch(() => reply({ error: 'failed' }));
+  if (sender.id !== chrome.runtime.id || (sender.frameId ?? 0) !== 0 || !record(msg)) return false;
+  void ordered(() => handle(msg, sender, reply)).catch(() => reply({ error: 'failed' }));
   return true;
 });
-chrome.tabs.onActivated.addListener(({ tabId }) => {
-  release(tabId, 'cancelled');
-  return ordered(async () => {
-    const job = await current();
-    if (job?.tab === tabId) await finish(job, { error: 'cancelled' }, true);
-  });
-});
-chrome.tabs.onRemoved.addListener((id) => {
-  release(id, 'closed');
-  return ordered(async () => {
-    const job = await current();
-    if (job?.tab === id) await finish(job, { error: 'closed' }, true);
-    else if (job?.owner === id) await finish(job, { error: 'cleared' });
-  });
-});
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== 'lookup-timeout') return;
+chrome.tabs.onRemoved.addListener((id) =>
   ordered(async () => {
-    const job = await current();
-    if (job && job.until <= Date.now()) await silentTimeout(job);
-  });
-});
+    listeners.delete(id);
+    if (waitingTab === id) waitingTab = undefined;
+    for (const job of jobs) if (job.owner === id) cancel(job);
+    for (const [tab, watch] of watches) if (tab === id || watch.owner === id) watches.delete(tab);
+  }),
+);

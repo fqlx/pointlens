@@ -1,61 +1,85 @@
 import { cabins, cpp, money } from '../core.ts';
-import type { LookupError, Quote } from '../types.ts';
+import type { FareError, Quote } from '../types.ts';
 import type { Award, AwardDetails } from './awards.ts';
 
-export type CachedResult = Quote | { error: LookupError; expires: number };
+export type CachedResult = Quote | { error: FareError; offer?: never; expires: number };
 
 export interface BadgeDisplay {
   label: string;
-  status: 'priced' | 'empty' | 'loading' | 'queued' | 'next';
+  status: 'priced' | 'empty' | 'loading' | 'shared' | 'queued' | 'next' | 'waiting';
   lines: [string, ...string[]];
 }
 
-const problems: Record<LookupError, string> = {
-  unknown: 'No matching airline seller confirmed.',
+const problems: Record<FareError, string> = {
+  'no-match': 'No comparable USD fare matched the cabin, airports and stop limit.',
+  unavailable: 'Google Flights returned an incomplete search page.',
   timeout: 'No matching fare confirmed in time.',
-  blocked: 'Google Flights unavailable or needs verification. Searches paused for 15 minutes.',
-  cancelled: 'The comparison tab became active. Leave it in the background and retry.',
-  closed: 'The comparison tab closed before a fare was confirmed. Click Retry to check again.',
-  inactive: 'Return to this Seats.aero tab and click Retry.',
-  busy: 'Another lookup just started. Try again shortly.',
+  'no-results': 'No matching flights found.',
+  blocked:
+    'Google requested verification, consent or a slower search rate. Searches paused for 15 minutes.',
   invalid: 'Check the airports and date.',
   failed: 'Search unavailable. Check Google Flights site access.',
-  cleared: 'Prices cleared.',
-  missing: 'The Google Flights comparison link is unavailable.',
-  expired: 'Click Retry for a fresh comparison.',
 };
 
 interface DisplayState {
+  checkingFee?: boolean;
   entry: CachedResult | undefined;
-  pending: boolean;
+  comparison: 'checking' | 'finished' | undefined;
+  retry?: { failures: number; error: FareError; repeatedMiss?: boolean } | undefined;
+  pending: 'loading' | 'shared' | undefined;
   next: boolean;
   paused: boolean;
-  attempted: boolean;
 }
 
 export function displayFor(
-  award: Award & { details: AwardDetails | null; linkError?: boolean },
+  award: Award & { details: AwardDetails | null; linkError?: boolean; inactive?: boolean },
   state: DisplayState,
 ): BadgeDisplay {
-  const { entry, pending, attempted, paused } = state;
-  if (entry && 'offer' in entry) {
+  const { entry, pending, paused } = state;
+  if (entry?.offer) {
     const { offer } = entry;
+    const price = money(offer.cash) + ' USD · ' + offer.seller;
+    const heading = offer.estimated ? price + ' · Estimate' : price;
+    if (state.checkingFee) {
+      return {
+        label: '…',
+        status: 'loading',
+        lines: [heading, 'Checking award fees'],
+      };
+    }
     const fee = award.details?.fee ?? null;
     const points = award.details?.points ?? award.points;
     const cents = cpp(offer.cash, fee, points).toFixed(2) + '¢/pt';
+    const exact = points === award.points ? '' : ` · ${points.toLocaleString('en-US')} points`;
     const feeText =
       fee == null ? 'before fees · USD fee unavailable' : `after ${money(fee)} in award fees`;
     const stops =
       offer.stops === 0 ? 'Nonstop' : `${offer.stops} ${offer.stops === 1 ? 'stop' : 'stops'}`;
     return {
-      label: fee == null ? cents + '*' : cents,
+      label: (offer.estimated ? '≈' : '') + cents + (fee == null ? '*' : ''),
       status: 'priced',
       lines: [
-        `${money(offer.cash)} USD · ${offer.seller}`,
-        `${cents} · ${feeText}`,
-        [offer.time, stops, offer.fare || cabins[award.q.cabin]].join(' · '),
+        heading,
+        `${cents}${exact} · ${feeText}`,
+        [
+          offer.time,
+          state.comparison ? stops + ' comparison' : stops,
+          offer.fare || cabins[award.q.cabin],
+        ].join(' · '),
+        ...(state.comparison && award.q.stops > 0
+          ? [
+              state.comparison === 'checking'
+                ? 'Checking for a cheaper connecting fare.'
+                : 'Connecting fare unavailable. It may cost less.',
+            ]
+          : []),
+        offer.estimated
+          ? 'Open to check the airline price when available'
+          : 'Airline price confirmed',
         award.linkError
-          ? 'Could not open Google Flights. Try again.'
+          ? award.inactive
+            ? 'Return to this tab and click again.'
+            : 'Could not open Google Flights. Try again.'
           : 'Open Google Flights · flight may differ',
       ],
     };
@@ -63,29 +87,41 @@ export function displayFor(
   if (pending)
     return {
       label: '…',
-      status: 'loading',
-      lines: ['Checking Google Flights', 'Looking for an airline seller in USD'],
+      status: pending,
+      lines: ['Checking Google Flights', 'Looking for a comparable USD fare'],
     };
-  if (paused) {
-    return { label: 'Pause', status: 'empty', lines: [problems.blocked] };
-  }
+  if (paused) return { label: '', status: 'waiting', lines: [''] };
   if (entry) {
+    const message = problems[entry.error];
+    if (entry.error === 'no-results' || entry.error === 'no-match')
+      return { label: 'No fare', status: 'empty', lines: [message, 'No price used.'] };
+    if (entry.error === 'invalid') return { label: 'No fare', status: 'empty', lines: [message] };
     return {
-      label: entry.error === 'blocked' ? 'Pause' : 'Retry',
+      label: 'Retry',
       status: 'empty',
-      lines: [problems[entry.error] ?? problems.failed, 'No price used.'],
+      lines: ['No price after 3 attempts', message, 'Click to retry.'],
     };
   }
-  if (attempted) return { label: 'Retry', status: 'empty', lines: [problems.expired] };
+  const automatic = 'Automatic checks continue for this page when you switch tabs.';
   if (state.next)
     return {
-      label: 'Next',
+      label: '…',
       status: 'next',
-      lines: ['Next in line', 'Finishing the current fare first'],
+      lines: ['Queued for Google Flights', automatic],
+    };
+  if (state.retry)
+    return {
+      label: '…',
+      status: 'queued',
+      lines: [
+        'Trying again automatically',
+        problems[state.retry.error],
+        `Attempt ${state.retry.failures + 1} of 3 for this row.`,
+      ],
     };
   return {
-    label: '',
+    label: '…',
     status: 'queued',
-    lines: ['Queued for Google Flights', 'Click Check to move this fare up'],
+    lines: ['Queued for Google Flights', automatic, 'Click to move this fare up.'],
   };
 }

@@ -52,26 +52,3 @@ test('cache keys distinguish day, route, cabin and stop ceiling', () => {
   const keys = changes.map((c) => P.key({ ...q, ...c }));
   assert.equal(new Set(keys).size, 6);
 });
-test('one-stop routes open a populated search form without ambiguous stop text', () => {
-  const trip: Query = { from: 'EWR', to: 'NRT', date: '2026-12-31', cabin: 'business', stops: 1 };
-  const search = (change: Partial<Query>) =>
-    new URL(P.googleURL({ ...trip, ...change })).searchParams.get('q');
-  assert.equal(search({}), 'One way flights from EWR to NRT on 2026-12-31 Business');
-  assert.equal(
-    search({ cabin: 'premium' }),
-    'One way flights from EWR to NRT on 2026-12-31 Economy',
-  );
-  assert.equal(
-    search({ stops: 0 }),
-    'One way flights from EWR to NRT on 2026-12-31 Business nonstop',
-  );
-});
-test('search passes only travel criteria in USD', () => {
-  const withDetails = { ...q, points: 125000, program: 'Example' };
-  const url = new URL(P.googleURL(withDetails));
-  assert.equal(url.hostname, 'www.google.com');
-  assert.equal(url.searchParams.get('q'), 'One way flights from JFK to HKG on 2027-01-07 Business');
-  assert.equal(url.searchParams.get('curr'), 'USD');
-  assert.doesNotMatch(url.href, /125000|Example/);
-  assert.throws(() => P.googleURL({ ...q, from: 'XXX&key=other' }));
-});

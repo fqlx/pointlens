@@ -40,15 +40,15 @@ export function queryFor(badge: HTMLElement): Award | undefined {
   return { q, points: amount, key: route, id: JSON.stringify([route, program, amount]) };
 }
 
-const wrapper = '[data-reka-popper-content-wrapper]';
+export const tooltipSelector = '[data-reka-popper-content-wrapper]';
 
 function tooltipRow(badge: HTMLElement): HTMLElement | undefined {
   const ids = (badge.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
   const root =
-    badge.closest('button')?.querySelector(wrapper) ??
+    badge.closest('button')?.querySelector(tooltipSelector) ??
     ids
       .map((id) => document.getElementById(id))
-      .map((node) => node?.closest(wrapper) ?? node)
+      .map((node) => node?.closest(tooltipSelector) ?? node)
       .find((node) => node?.querySelector('.simple-tooltip__row,[data-dismissable-layer]'));
   if (!root) return;
 
@@ -87,13 +87,23 @@ function confirmedFee(row: HTMLElement): number | null {
   return amount !== null && amount > 0 ? amount : null;
 }
 
+// The table may recycle a badge before its old tooltip closes. Equal
+// rounded points alone cannot authorize applying that fee to a new award.
+const openTooltips = new WeakMap<HTMLElement, { row: HTMLElement; id: string }>();
+
 export function readTooltip(
   award: Award & { badge: HTMLElement; details: AwardDetails | null },
 ): HTMLElement | null {
   const { badge } = award;
-  if (badge.getAttribute('data-state') === 'closed') return null;
+  if (badge.getAttribute('data-state') === 'closed') {
+    openTooltips.delete(badge);
+    return null;
+  }
   const row = tooltipRow(badge);
   if (!row || queryFor(badge)?.id !== award.id) return null;
+  const previous = openTooltips.get(badge);
+  if (previous?.row === row && previous.id !== award.id) return null;
+  if (previous?.row !== row) openTooltips.set(badge, { row, id: award.id });
 
   // A displayed 36.3k can refer to 36,250. Reject a tooltip outside the
   // badge's rounding interval, since the site may have reused a table row.

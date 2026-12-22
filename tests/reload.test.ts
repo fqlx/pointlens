@@ -210,3 +210,79 @@ test('a navigation during the build check keeps the original results URL', async
   ui.focus();
   assert.equal(ui.state.reloads, 1);
 });
+
+test('a complete manual developer build refreshes the results once', async () => {
+  const ui = await results();
+  ui.notify('manual:invalid:20');
+  ui.resume();
+  assert.equal(ui.state.reloads, 0);
+  ui.notify('manual:' + id + ':' + Date.now());
+  ui.resume();
+  assert.equal(ui.state.reloads, 1);
+});
+
+test('developer popup reload validates the build and never drops a provider cooldown', async () => {
+  for (const variant of ['saved', 'legacy', 'changed', 'unavailable', 'no-storage', 'webstore']) {
+    const html = readFileSync(join(development, 'popup.html'), 'utf8');
+    const { document } = parseHTML(html);
+    const until = Date.now() + 600000;
+    let count = 0;
+    const data: Record<string, unknown> =
+      variant === 'saved' ? { searchPause: { until: until + 10000, reason: 'challenge' } } : {};
+    const chrome = {
+      storage: {
+        onChanged: { addListener() {} },
+        local: {
+          get: async () => data,
+          set: async (value: Record<string, unknown>) => {
+            if (variant === 'no-storage') throw Error('storage unavailable');
+            Object.assign(data, value);
+          },
+        },
+        session: { get: async () => ({ pause: until }) },
+      },
+      runtime: {
+        getManifest: () => ({
+          version: '2.0.0',
+          update_url: variant === 'webstore' ? 'installed' : undefined,
+        }),
+        getURL: (s: string) => 'chrome-extension://test/' + s,
+        reload: () => count++,
+      },
+    };
+    runInNewContext(readFileSync(join(development, 'popup.js'), 'utf8'), {
+      chrome,
+      document,
+      AbortSignal,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      async fetch(url: string) {
+        assert.equal(url, 'chrome-extension://test/build.json');
+        if (variant === 'unavailable') throw Error('no marker');
+        return Response.json({ id: variant === 'changed' ? '0'.repeat(64) : id });
+      },
+    });
+    await settle();
+    const button = document.querySelector<HTMLButtonElement>('#reload-dev');
+    if (variant === 'webstore') {
+      assert.equal(button, null);
+      continue;
+    }
+    assert.ok(button);
+    button.click();
+    button.click();
+    await settle();
+    if (variant === 'legacy' || variant === 'saved') {
+      assert.equal(count, 1);
+      assert.equal(
+        (data.searchPause as { until: number }).until,
+        until + (variant === 'saved' ? 10000 : 0),
+      );
+      assert.ok(String(data.pointLensReload).startsWith('manual:' + id + ':'));
+    } else {
+      assert.equal(count, 0);
+      assert.equal(button.disabled, false);
+      assert.equal(data.pointLensReload, undefined);
+    }
+  }
+});

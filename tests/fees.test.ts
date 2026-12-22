@@ -62,6 +62,11 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
     lookups: Lookup[] = [];
   const FocusEvent = class extends window.Event {};
   const PointerEvent = class extends window.Event {};
+  function enter(host: HTMLElement) {
+    const hover = new PointerEvent('pointerenter');
+    Object.defineProperty(hover, 'isTrusted', { value: true });
+    host.dispatchEvent(hover);
+  }
   for (const badge of badges) {
     const button = buttonFor(badge);
     for (const target of [button, badge]) target.focus = () => interactions.push('focus');
@@ -149,8 +154,6 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
     IntersectionObserver,
     FocusEvent,
     PointerEvent,
-    requestAnimationFrame: (fn: FrameRequestCallback) => setTimeout(() => fn(Date.now()), 10),
-    cancelAnimationFrame: clearTimeout,
   };
   Object.assign(window, view);
 
@@ -204,6 +207,7 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
       chip(1)?.textContent === '2.69¢/pt',
     'apply each fee separately using 36,250 points rather than 36,300',
   );
+  assert.match(chip(0)?.getAttribute('aria-label') ?? '', /2\.75¢\/pt · 36,250 points · after/);
   assert.equal(
     chip(2)?.textContent,
     '2.76¢/pt*',
@@ -214,8 +218,26 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
   assert.equal(lookups[0]?.q.date, '2027-02-10');
 
   // The site can recycle a badge while the cash comparison remains applicable.
+  const first = badgeAt(badges, 0);
+  const host = buttonFor(first);
+  first.dispatchEvent(new FocusEvent('focus'));
+  await eventually(() => !!host.querySelector('.pl-summary'), 'read the original open tooltip');
+  const modal = document.createElement('div');
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  document.body.append(modal);
   badgeAt(badges, 0).dataset.amount = '250.00';
   source(badgeAt(badges, 0)).textContent = 'Alaska';
+  await eventually(
+    () => !!chip(0)?.getAttribute('aria-label')?.includes('Checking award fees'),
+    'do not flash a before-fees value while a filtered row is being checked',
+  );
+  assert.equal(chip(0)?.textContent, '…');
+  assert.match(chip(0)?.getAttribute('aria-label') ?? '', /\$1,001 USD/);
+  assert.ok(host.querySelector('.simple-tooltip__row'), 'the old row is still open');
+  assert.equal(host.querySelector('.pl-summary'), null, 'never reuse the old program’s fee');
+  first.dispatchEvent(new FocusEvent('blur'));
+  modal.remove();
   await eventually(
     () => chip(0)?.textContent === '2.07¢/pt' && closed(),
     'refresh fees when a program changes',
@@ -227,24 +249,54 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
   );
   assert.equal(lookups.length, 1, 'a different program does not require another cash search');
 
+  // An unresponsive page or an open modal must not leave the badge loading forever.
+  document.body.append(modal);
+  source(badgeAt(badges, 0)).textContent = 'American';
+  await eventually(
+    () => chip(0)?.textContent === '2.76¢/pt*',
+    'a blocked fee probe eventually shows the labeled pre-fee value',
+  );
+  modal.remove();
+  await eventually(() => chip(0)?.textContent === '2.07¢/pt' && closed(), 'apply late fees');
+  assert.equal(lookups.length, 1);
+
+  // An unrelated panel must not close a live price link. Leaving the window
+  // can skip pointerleave, so the old hover must not survive refocus.
+  enter(host);
+  await eventually(() => !!document.querySelector('.pl-float'), 'show the price link');
+  document.body.append(modal);
+  modal.dispatchEvent(new window.Event('scroll', { bubbles: true }));
+  assert.ok(document.querySelector('.pl-float'));
+  modal.remove();
+  window.dispatchEvent(new window.Event('blur'));
+  assert.equal(document.querySelector('.pl-float'), null);
+  window.dispatchEvent(new window.Event('focus'));
+
   // A real pointer entering the badge mid-read owns the open tooltip.
   const last = buttonFor(badgeAt(badges, 3));
-  badgeAt(badges, 3).addEventListener(
-    'focus',
-    () => {
-      const hover = new PointerEvent('pointerenter');
-      Object.defineProperty(hover, 'isTrusted', { value: true });
-      last.dispatchEvent(hover);
-    },
-    { once: true },
-  );
+  badgeAt(badges, 3).addEventListener('focus', () => enter(last), { once: true });
+  // Move the first award offscreen before its floating tooltip opens.
+  // No pointerleave is delivered, as can happen for keyboard focus.
+  enter(host);
+  visible.delete(first);
   visible.add(badgeAt(badges, 3));
   window.dispatchEvent(new window.Event('scroll'));
   observers.forEach((observer) => observer.notify());
   await eventually(() => chip(3)?.textContent === '2.55¢/pt', 'read the newly visible award');
   await pause(300);
+  assert.equal(document.querySelector('.pl-float'), null, 'no offscreen tooltip');
   assert.ok(last.querySelector('[data-reka-popper-content-wrapper]'), 'respect the user’s hover');
   assert.equal(last.hasAttribute('data-pl-reading'), false);
+
+  // A native tooltip can remain open when a filter pushes its trigger out
+  // of view. Resume other fee checks without forcibly closing that tooltip.
+  source(badgeAt(badges, 2)).textContent = 'American';
+  await pause(300);
+  assert.notEqual(chip(2)?.textContent, '2.75¢/pt', 'protect the visible native tooltip');
+  visible.delete(badgeAt(badges, 3));
+  observers.forEach((observer) => observer.notify());
+  await eventually(() => chip(2)?.textContent === '2.75¢/pt', 'ignore an offscreen native tooltip');
+  assert.ok(last.querySelector('[data-reka-popper-content-wrapper]'));
   last.dispatchEvent(new PointerEvent('pointerleave'));
   badgeAt(badges, 3).dispatchEvent(new FocusEvent('blur'));
   assert.equal(lookups.length, 2);
@@ -252,10 +304,105 @@ test('automatic fees stay on their own visible award while sharing cash quotes',
   assert.deepEqual(interactions, [], 'fee discovery cannot click the award or take keyboard focus');
 });
 
-test('pointer-only tooltips reject mismatched points, unconfirmed zeros and other currencies', async (t) => {
+function feeTable(count: number) {
   const { window, document } = parseHTML(
-    '<html><body><table><tbody></tbody></table></body></html>',
+    '<html><body><table><tbody>' +
+      Array.from({ length: count }, (_, i) => award('Program ' + i)).join('') +
+      '</tbody></table></body></html>',
   );
+  Object.assign(document, { hidden: false, activeElement: document.body });
+  document.hasFocus = () => true;
+  const badges = [...document.querySelectorAll<HTMLElement>('[data-slot="cabin-price-badge"]')];
+  let measures = 0,
+    lookups = 0;
+  const box = (top: number) => ({
+    x: 0,
+    y: top,
+    top,
+    left: 0,
+    width: 108,
+    height: 32,
+    right: 108,
+    bottom: top + 32,
+    toJSON: () => ({ top }),
+  });
+  document.querySelector('table')!.getBoundingClientRect = () => box(5);
+  for (const [i, badge] of badges.entries()) {
+    badge.getBoundingClientRect = () => {
+      measures++;
+      return box(i * 40 + 5);
+    };
+  }
+  let notify: (
+    samples: { target: Element; isIntersecting: boolean; intersectionRatio: number }[],
+  ) => void;
+  class IntersectionObserver {
+    constructor(callback: typeof notify) {
+      notify = callback;
+    }
+    observe(badge: HTMLElement) {
+      update(badge);
+    }
+    unobserve() {}
+  }
+  function update(badge: HTMLElement) {
+    const box = badge.getBoundingClientRect();
+    const visible = box.top >= 0 && box.bottom <= 250;
+    notify([{ target: badge, isIntersecting: visible, intersectionRatio: +visible }]);
+  }
+  const chrome = {
+    runtime: {
+      async sendMessage(msg: Message) {
+        if (msg.type === 'cached') return { quotes: {} };
+        ++lookups;
+        return {
+          offer: {
+            cash: 1001,
+            seller: 'American',
+            time: '7:52 AM',
+            fare: 'Basic Economy',
+            stops: 0,
+          },
+          expires: Date.now() + 600000,
+        };
+      },
+    },
+    storage: { onChanged: { addListener() {} } },
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    chrome,
+    console,
+    AbortController,
+    URL,
+    innerWidth: 1250,
+    innerHeight: 250,
+    IntersectionObserver,
+    FocusEvent: window.Event,
+    PointerEvent: window.Event,
+    MutationObserver: window.MutationObserver,
+    setTimeout,
+    clearTimeout,
+    setInterval() {},
+  });
+
+  return {
+    badges,
+    document,
+    update,
+    measures: () => measures,
+    lookups: () => lookups,
+    run() {
+      vm.runInContext(bundle, context, { filename: 'content.js' });
+    },
+    stop() {
+      Object.assign(document, { hidden: true });
+    },
+  };
+}
+
+test('pointer-only tooltips reject mismatched points, unconfirmed zeros and other currencies', async (t) => {
   const rows = [
     ['36,250 pts', '+ $5.60 USD', '2.75¢/pt'],
     ['36,550 pts', '+ $99.60 USD', '2.76¢/pt*'],
@@ -263,27 +410,10 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
     ['36,250 pts', '+ $0.00 USD', '2.76¢/pt*'],
     ['36,250 pts', 'No taxes or fees', '2.76¢/pt'],
   ];
-  const body = document.querySelector('tbody');
-  assert.ok(body);
-  body.innerHTML = rows.map((_, i) => award('Program ' + i)).join('');
-  Object.assign(document, { hidden: false });
-  document.hasFocus = () => true;
-  const badges = [...document.querySelectorAll<HTMLElement>('[data-slot="cabin-price-badge"]')];
+  const { document, badges, run, stop, lookups } = feeTable(rows.length);
   let opened = 0,
-    closed = 0,
-    queries = 0;
+    closed = 0;
   for (const [i, badge] of badges.entries()) {
-    badge.getBoundingClientRect = () => ({
-      width: 114,
-      height: 32,
-      x: 100,
-      y: 50 * i,
-      top: 50 * i,
-      left: 100,
-      bottom: 50 * i + 32,
-      right: 214,
-      toJSON: () => ({ top: 50 * i }),
-    });
     badge.addEventListener('pointermove', () => {
       ++opened;
       const parent = buttonFor(badge);
@@ -307,53 +437,101 @@ test('pointer-only tooltips reject mismatched points, unconfirmed zeros and othe
       badge.dataset.state = 'closed';
     });
   }
-  const chrome = {
-    runtime: {
-      async sendMessage(msg: Message) {
-        if (msg.type === 'cached') return { quotes: {} };
-        ++queries;
-        return {
-          offer: {
-            cash: 1001,
-            seller: 'American',
-            time: '7:52 AM',
-            fare: 'Basic Economy',
-            stops: 0,
-          },
-          expires: Date.now() + 900000,
-        };
-      },
-    },
-    storage: { onChanged: { addListener() {} } },
-  };
-  const context = vm.createContext({
-    window,
-    document,
-    chrome,
-    console,
-    AbortController,
-    URL,
-    innerWidth: 1250,
-    innerHeight: 800,
-    FocusEvent: window.Event,
-    PointerEvent: window.Event,
-    MutationObserver: window.MutationObserver,
-    setTimeout,
-    clearTimeout,
-    setInterval() {},
-  });
-  vm.runInContext(bundle, context, { filename: 'content.js' });
-  t.after(() => {
-    Object.assign(document, { hidden: true });
-  });
+  run();
+  t.after(stop);
   await eventually(
     () => closed === rows.length && !document.querySelector('[data-pl-reading]'),
     'all local tooltip checks close',
   );
-  assert.equal(queries, 1);
+  assert.equal(lookups(), 1);
   assert.equal(opened, rows.length);
   assert.deepEqual(
     badges.map((b) => b.querySelector('.pl-rate')?.textContent),
     rows.map((r) => r[2]),
   );
+});
+
+test('a 67-award page reads each fee once without repeatedly measuring the entire table', async (t) => {
+  const count = 67;
+  const { document, badges, run, stop, measures, lookups } = feeTable(count);
+  const opened: number[] = [];
+  for (const [i, badge] of badges.entries()) {
+    const host = buttonFor(badge);
+    badge.addEventListener('focus', () => {
+      opened.push(i);
+      badge.dataset.state = 'instant-open';
+      host.insertAdjacentHTML(
+        'beforeend',
+        '<div data-reka-popper-content-wrapper><div class="simple-tooltip__row"><span>36,250 pts</span><span>+ $' +
+          (i + 1) +
+          '.00 USD</span></div></div>',
+      );
+    });
+    badge.addEventListener('blur', () => {
+      badge.dataset.state = 'closed';
+      host.querySelector('[data-reka-popper-content-wrapper]')?.remove();
+    });
+  }
+  run();
+  t.after(stop);
+  await eventually(
+    () => opened.length === count && !document.querySelector('[data-pl-reading]'),
+    'finish collecting every program fee',
+  );
+  t.diagnostic(count + ' awards, ' + measures() + ' badge measurements');
+  assert.equal(lookups(), 1);
+  assert.deepEqual(
+    opened,
+    badges.map((_, i) => i),
+  );
+  assert.deepEqual(
+    badges.map((b) => b.querySelector('.pl-rate')?.textContent),
+    badges.map((_, i) => ((1000 - i) / 362.5).toFixed(2) + '¢/pt'),
+  );
+  assert.ok(measures() < count * 10, 'each completed fee should not trigger a full layout pass');
+});
+test('a pointer-only fee waits for its row to enter view and leaves other checks moving', async (t) => {
+  const { badges, run, stop, update, lookups } = feeTable(2);
+  const first = badgeAt(badges, 0),
+    second = badgeAt(badges, 1);
+  const initial = first.getBoundingClientRect;
+  let below = true,
+    moves = 0;
+  first.getBoundingClientRect = () => ({
+    ...initial(),
+    top: below ? 400 : 50,
+    bottom: below ? 432 : 82,
+  });
+  second.getBoundingClientRect = () => ({ ...initial(), top: 455, bottom: 487 });
+  first.addEventListener('pointermove', () => {
+    ++moves;
+    first.dataset.state = 'delayed-open';
+    buttonFor(first).insertAdjacentHTML(
+      'beforeend',
+      '<div data-reka-popper-content-wrapper><div class="simple-tooltip__row"><span>36,250 pts</span><span>+ $5.60 USD</span></div></div>',
+    );
+  });
+  second.addEventListener('focus', () => {
+    second.dataset.state = 'instant-open';
+    buttonFor(second).insertAdjacentHTML(
+      'beforeend',
+      '<div data-reka-popper-content-wrapper><div class="simple-tooltip__row"><span>36,250 pts</span><span>+ $25 USD</span></div></div>',
+    );
+  });
+  for (const badge of badges)
+    badge.addEventListener('blur', () => {
+      badge.dataset.state = 'closed';
+      buttonFor(badge).querySelector('[data-reka-popper-content-wrapper]')?.remove();
+    });
+  run();
+  t.after(stop);
+  const value = (badge: HTMLElement) => badge.querySelector('.pl-rate')?.textContent;
+  await eventually(() => value(second) === '2.69¢/pt', 'the next offscreen award can complete');
+  assert.equal(moves, 0);
+  assert.equal(value(first), '2.76¢/pt*');
+  below = false;
+  update(first);
+  await eventually(() => value(first) === '2.75¢/pt', 'apply the fee when its row becomes visible');
+  assert.equal(moves, 1);
+  assert.equal(lookups(), 1);
 });

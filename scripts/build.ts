@@ -15,6 +15,7 @@ const outdir = development ? join(root, 'PointLens-Dev') : publicDir;
 const entries = ['content', 'flights', 'worker', 'popup'];
 const placeholder = '__POINTLENS_SHA256_BEFORE_STAMPING__';
 const packagePath = join(root, 'package.json');
+const license = join(root, 'vendor', 'fli-js', 'LICENSE');
 const assets = [
   'manifest.json',
   'content.css',
@@ -60,12 +61,13 @@ const verifyExtension: Plugin = {
   name: 'verify-extension',
   setup(builder) {
     builder.onLoad({ filter: /[/\\]worker\.ts$/ }, () => ({
-      watchFiles: [packagePath, ...assets.map((file) => join(publicDir, file))],
+      watchFiles: [packagePath, license, ...assets.map((file) => join(publicDir, file))],
     }));
     builder.onEnd(async (result) => {
       if (result.errors.length || !result.outputFiles) return;
       const files = new Map<string, Buffer>();
       for (const name of assets) files.set(name, await readFile(join(publicDir, name)));
+      files.set('fli-js-LICENSE.txt', await readFile(license));
       const manifest: typeof initialManifest = JSON.parse(files.get('manifest.json')!.toString());
       const pkg: { version: string } = JSON.parse(await readFile(packagePath, 'utf8'));
       if (manifest.version !== pkg.version || manifest.manifest_version !== 3)
@@ -91,9 +93,11 @@ const verifyExtension: Plugin = {
         )
           throw new Error('Missing development build ID');
         manifest.name += ' (Dev)';
+        manifest.action.default_title += ' (Dev)';
         files.set('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2) + '\n'));
         return publishDevelopment(files, bundles);
       }
+      await publish(join(outdir, 'fli-js-LICENSE.txt'), files.get('fli-js-LICENSE.txt')!);
       for (const [name, text] of bundles) await publish(join(outdir, name), Buffer.from(text));
       // Older public builds used this marker. Remove it when migrating a checkout.
       const legacy = join(publicDir, 'build.json');

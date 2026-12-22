@@ -2,3 +2,4 @@
 *.png binary
 *.jpg binary
 PointLens-Auto/*.js linguist-generated=true
+vendor/fli-js/index.js linguist-generated=true

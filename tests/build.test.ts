@@ -20,7 +20,14 @@ test('public and development builds stay separate and only completed changes tri
   const root = join(import.meta.dirname, '..');
   const cwd = mkdtempSync(join(tmpdir(), 'pointlens-build-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const file of ['package.json', 'tsconfig.json', 'scripts', 'src', 'PointLens-Auto'])
+  for (const file of [
+    'package.json',
+    'tsconfig.json',
+    'scripts',
+    'src',
+    'vendor',
+    'PointLens-Auto',
+  ])
     cpSync(join(root, file), join(cwd, file), { recursive: true });
   symlinkSync(join(root, 'node_modules'), join(cwd, 'node_modules'), 'junction');
   const build = (...args: string[]) =>
@@ -61,6 +68,10 @@ test('public and development builds stay separate and only completed changes tri
   assert.deepEqual(manifest(devDir), {
     ...manifest(publicDir),
     name: manifest(publicDir).name + ' (Dev)',
+    action: {
+      ...manifest(publicDir).action,
+      default_title: manifest(publicDir).action.default_title + ' (Dev)',
+    },
   });
   const initial = current();
   const before = statSync(marker);

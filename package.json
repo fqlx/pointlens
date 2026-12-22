@@ -1,6 +1,6 @@
 {
   "name": "pointlens",
-  "version": "1.9.1",
+  "version": "2.3.2",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,6 +9,7 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "build:dev": "node scripts/build.ts --dev",
+    "benchmark": "node scripts/benchmark.ts",
     "dev": "node scripts/build.ts --watch",
     "check:build": "node scripts/build.ts --check",
     "typecheck": "tsc --noEmit",

@@ -1,32 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { setImmediate as tick } from 'node:timers/promises';
-import { runInNewContext } from 'node:vm';
 import { parseHTML } from 'linkedom';
 import * as PointLens from '../src/core.ts';
 import * as F from '../src/fares.ts';
-import type { Query, Choice, Offer } from '../src/types.ts';
+import type { Query, Itinerary } from '../src/types.ts';
 
 const q: Query = { from: 'JFK', to: 'HKG', date: '2027-01-07', cabin: 'economy', stops: 0 };
-const flight =
-  'From 694 US dollars. Nonstop flight with Cathay Pacific. Leaves John F. Kennedy International Airport at 1:40 PM on Thursday, January 7 and arrives at Hong Kong International Airport at 6:55 PM on Friday, January 8. Total duration 16 hr 15 min. 1 carry-on bag included. 1 checked bag included. Select flight';
-const choice: Choice = { rank: 694, carrier: 'Cathay Pacific', stops: 0, time: '1:40 PM' };
+const choice: Itinerary = { carrier: 'Cathay Pacific', stops: 0, time: '1:40 PM' };
 const agency = 'Continue to book with Travomint for 666 US dollars';
 const airline = 'Continue to book with Cathay Pacific airline for 694 US dollars';
 const group = 'Book with Cathay PacificAirline';
-test('select an eligible itinerary only using the advertised price to rank candidates', () => {
-  assert.deepEqual(F.parseChoice(flight, q), choice);
-  assert.equal(F.parseChoice(flight.replace('Nonstop', '1 stop'), q), null);
-  assert.equal(F.parseChoice(flight.replace('Nonstop', '1 stop'), { ...q, stops: 1 })?.stops, 1);
-  for (const bad of [
-    flight.replace('January 7', 'January 8'),
-    flight.replace('US dollars', 'Canadian dollars'),
-    flight.replace('16 hr', 'Self-transfer 16 hr'),
-  ])
-    assert.equal(F.parseChoice(bad, q), null);
-});
 test('airline seller is mandatory for both expanded and collapsed offers', () => {
   assert.deepEqual(F.parseOffer(airline, group), { cash: 694, seller: 'Cathay Pacific', fare: '' });
   assert.equal(F.parseOffer(agency, 'Book with TravomintTravel agency'), null);
@@ -51,26 +34,8 @@ function element(doc: Document, selector: string) {
 function setRendered(node: Element, visible = true) {
   Object.defineProperty(node, 'getClientRects', {
     configurable: true,
-    value: () => (visible ? [{}] : []),
+    value: () => (visible ? [{ width: 160, height: 24 }] : []),
   });
-}
-
-function copyCard(node: HTMLElement) {
-  const copy = node.cloneNode(true) as HTMLElement;
-  setRendered(copy);
-  return copy;
-}
-
-function flightChoice(text: string, query: Query) {
-  const chosen = F.parseChoice(text, query);
-  assert.ok(chosen, 'Expected the itinerary to match');
-  return chosen;
-}
-
-function setCabin(doc: Document, name: string) {
-  const label = element(doc, '[aria-label="Change seating class."]').parentElement?.lastChild;
-  assert.ok(label);
-  label.textContent = name;
 }
 
 function page(raw: string) {
@@ -78,45 +43,17 @@ function page(raw: string) {
   for (const n of document.querySelectorAll('*')) setRendered(n);
   return document;
 }
-function list() {
-  return page(
-    '<div role="combobox"><span aria-label="Change ticket type."></span>One way</div>' +
-      '<div role="combobox"><span aria-label="Change seating class."></span>Economy (include Basic)</div>' +
-      '<input aria-label="Where from? New York JFK"><input aria-label="Where to? Hong Kong HKG">' +
-      '<input aria-label="Departure" value="Thu, Jan 7"><button aria-label="1 passenger, change number of passengers."></button>' +
-      '<div aria-label="Track prices from New York to Hong Kong departing 2027-01-07"></div>' +
-      '<div role="link" aria-label="' +
-      flight +
-      '"></div>',
-  );
-}
-test('a one-stop search ranks only nonstop and one-stop options, even with cheaper two-stop results', () => {
-  const doc = list();
-  const nonstop = element(doc, '[role="link"]');
-  const one = copyCard(nonstop),
-    two = copyCard(nonstop);
-  one.setAttribute('aria-label', flight.replace('Nonstop', '1 stop').replace('694', '570'));
-  two.setAttribute('aria-label', flight.replace('Nonstop', '2 stops').replace('694', '320'));
-  nonstop.after(one, two);
-  const query: Query = { ...q, stops: 1 };
-  assert.equal(F.choose(doc, query)?.choice.rank, 570);
-  assert.equal(F.choose(doc, q)?.choice.rank, 694);
-  one.remove();
-  assert.equal(F.choose(doc, query)?.choice.rank, 694);
-  nonstop.remove();
-  assert.equal(F.choose(doc, query), null);
+const dfw: Query = { from: 'DFW', to: 'MIA', date: '2027-02-24', cabin: 'economy', stops: 0 };
+test('the airline booking must confirm DFW again, using its own cash price', () => {
+  const selected = { carrier: 'American', time: '9:40 AM', stops: 0 };
+  const booking = (origin: string) =>
+    page(`
+    <p>One way Economy 1 passenger Selected flights Wed, Feb 24 9:40 AM – 1:34 PM American 2 hr 54 min ${origin}–MIA Nonstop Booking options</p>
+    <div>Book with American<span>Airline</span><button aria-label="Continue to book with American, Main Cabin for 96 US dollars">Continue</button></div>`);
+  assert.equal(F.directOffer(booking('DAL'), dfw, selected), undefined);
+  assert.equal(F.directOffer(booking('DFW'), dfw, selected)?.cash, 96);
 });
-test('rendered airports, one-way, full date and cabin must match', () => {
-  const doc = list();
-  assert.equal(F.choose(doc, q)?.choice.carrier, 'Cathay Pacific');
-  for (const change of [
-    { from: 'LGA' },
-    { to: 'SIN' },
-    { date: '2028-01-07' },
-    { cabin: 'business' },
-  ] as const)
-    assert.equal(F.choose(doc, { ...q, ...change }), null);
-});
+
 const makeBooking = (body = '') =>
   page(
     '<p>Itinerary summary One wayEconomy 1 passenger $666 Lowest total price Selected flights Track prices Thu, Jan 7 1:40 PM – 6:55 PM+1 Cathay Pacific 16 hr 15 min JFK–HKG Nonstop Booking options</p><div>Book with TravomintTravel agency<button aria-label="' +
@@ -130,17 +67,17 @@ test('ignore a $666 agency offer, use the $694 airline listing and reject other 
       airline +
       '">Continue</button></div>',
   );
-  assert.equal(F.directOffers(doc, q, choice)[0]?.cash, 694);
-  assert.deepEqual(F.directOffers(makeBooking(), q, choice), []);
+  assert.equal(F.directOffer(doc, q, choice)?.cash, 694);
+  assert.equal(F.directOffer(makeBooking(), q, choice), undefined);
   for (const change of [
     { from: 'LGA' },
     { to: 'SIN' },
     { date: '2027-01-08' },
     { cabin: 'premium' },
   ] as const)
-    assert.deepEqual(F.directOffers(doc, { ...q, ...change }, choice), []);
+    assert.equal(F.directOffer(doc, { ...q, ...change }, choice), undefined);
   for (const change of [{ carrier: 'Delta' }, { time: '6:31 AM' }, { stops: 1 }])
-    assert.deepEqual(F.directOffers(doc, q, { ...choice, ...change }), []);
+    assert.equal(F.directOffer(doc, q, { ...choice, ...change }), undefined);
 });
 const sellerPage = () =>
   makeBooking(
@@ -149,139 +86,33 @@ const sellerPage = () =>
       '">Continue</button></div>',
   );
 
-interface FlightMessage {
-  type: 'identify' | 'select' | 'result';
-  offer?: Offer;
-  error?: string | null;
-}
-
-interface RunOptions {
-  initiallyVisible?: boolean;
-  focused?: boolean;
-  hideAfterStartup?: boolean;
-  rejectSelection?: boolean;
-  events?: string[];
-  stopWhen?: () => boolean;
-}
-
-// Run the shipping script in a fresh realm. A full Date subclass leaves
-// calendar parsing intact while the test drives the asynchronous poll loop.
-async function runLookup(doc: Document, query: Query, options: RunOptions = {}) {
-  const messages: FlightMessage[] = [];
-  const selections: boolean[] = [];
-  const timers: { run: () => void | Promise<void>; delay: number }[] = [];
-  let now = 0;
-  let hidden = !options.initiallyVisible;
-  Object.defineProperty(doc, 'hidden', { configurable: true, get: () => hidden });
-  doc.hasFocus = () => Boolean(options.focused);
-  const runtime = {
-    async sendMessage(message: FlightMessage) {
-      messages.push(message);
-      options.events?.push(message.type);
-      if (message.type === 'select') selections.push(doc.hidden);
-      if (message.type === 'identify') return { q: query, token: 'job', until: 26000 };
-      return { ok: !(message.type === 'select' && options.rejectSelection) };
-    },
-  };
-  const source = readFileSync(join(import.meta.dirname, '../PointLens-Auto/flights.js'), 'utf8');
-  runInNewContext(source, {
-    document: doc,
-    chrome: { runtime },
-    Date: class extends Date {
-      static override now() {
-        return now;
-      }
-    },
-    setTimeout(run: () => void | Promise<void>, delay: number) {
-      return timers.push({ run, delay });
-    },
-  });
-  await tick();
-  assert.ok(!options.stopWhen?.(), 'No selection at startup');
-  if (options.hideAfterStartup) hidden = true;
-  while (timers.length && now < 30000 && !options.stopWhen?.()) {
-    const timer = timers.shift();
-    assert.ok(timer);
-    now += Math.max(timer.delay, 1);
-    for (const node of doc.querySelectorAll('*')) setRendered(node);
-    await timer.run();
-    await tick();
+test('disabled airline offers are ignored until the booking control is enabled', () => {
+  const doc = sellerPage();
+  const button = element(doc, 'button[aria-label*="Cathay Pacific"]');
+  const card = element(doc, 'div:last-child');
+  for (const disabled of [button, card]) {
+    disabled.setAttribute('aria-disabled', 'true');
+    assert.equal(F.directOffer(doc, q, choice), undefined);
+    disabled.setAttribute('aria-disabled', 'false');
+    assert.equal(F.directOffer(doc, q, choice)?.cash, 694);
   }
-  assert.ok(selections.every(Boolean), 'No selection while visible');
-  return messages;
-}
-
-test('background script follows a single comparison and returns the airline quote without using the booking link', async () => {
-  const doc = list();
-  let clicked = 0;
-  let checkoutClicks = 0;
-  element(doc, '[role="link"]').onclick = () => {
-    clicked++;
-    doc.body.innerHTML = sellerPage().body.innerHTML;
-  };
-  doc.addEventListener('click', (e) => {
-    if ((e.target as Element | null)?.tagName === 'BUTTON') checkoutClicks++;
-  });
-  const actions = await runLookup(doc, q);
-  assert.equal(clicked, 1);
-  assert.equal(checkoutClicks, 0);
-  assert.deepEqual(
-    actions.map((a) => a.type),
-    ['identify', 'select', 'result'],
-  );
-  assert.equal(actions.at(-1)?.offer?.cash, 694);
 });
 
-test('premium picker requires the correct route and never values an economy result as premium', async () => {
-  const premium: Query = { ...q, cabin: 'premium' };
-  const doc = list();
-  const events: string[] = [];
-  const picker = element(doc, '[aria-label="Change seating class."]').parentElement;
-  assert.ok(picker);
-  picker.onclick = () => {
-    events.push('open');
-    doc.body.insertAdjacentHTML(
-      'beforeend',
-      '<ul role="listbox" aria-label="Select your preferred seating class."><li role="option">Economy</li><li role="option">Premium economy</li></ul>',
-    );
-    element(doc, 'li:last-child').onclick = () => {
-      events.push('premium');
-      setCabin(doc, 'Premium economy');
-      element(doc, 'ul').remove();
-    };
-  };
-  element(doc, '[role="link"]').onclick = () => {
-    events.push('itinerary');
-    doc.body.innerHTML = sellerPage().body.innerHTML;
-  };
-  assert.equal(F.choose(doc, premium), null);
-  const messages = await runLookup(doc, premium, { events });
-  assert.deepEqual(events, ['identify', 'open', 'premium', 'select', 'itinerary', 'result']);
-  assert.equal(messages.at(-1)?.offer, undefined);
+test('overlapping booking summaries cannot mix an old selection with new airline prices', () => {
+  for (const [before, after] of [
+    ['Selected flights', 'Selected flights Selected flights'],
+    ['JFK–HKG', 'JFK–HKG EWR–HKG'],
+    ['One wayEconomy', 'One wayEconomy One wayBusiness Class'],
+    ['Nonstop', 'Nonstop 1 stop'],
+    ['1 passenger', '1 passenger 2 passengers'],
+  ] as const) {
+    const doc = sellerPage();
+    const summary = element(doc, 'p');
+    summary.textContent = summary.innerText.replace(before, after);
+    assert.equal(F.directOffer(doc, q, choice), undefined, after);
+  }
 });
 
-test('after a cabin change only rendered results for one passenger qualify', () => {
-  const doc = list();
-  const premium: Query = { ...q, cabin: 'premium' };
-  setCabin(doc, 'Premium economy');
-  element(doc, 'button').setAttribute('aria-label', '1 passenger');
-  doc.body.setAttribute('aria-hidden', 'true');
-  const card = element(doc, '[role="link"]');
-  const duplicate = copyCard(card);
-  setRendered(duplicate, false);
-  duplicate.setAttribute('aria-label', flight.replace('694', '500'));
-  card.before(duplicate);
-  assert.equal(F.choose(doc, premium)?.choice.rank, 694);
-  assert.equal(F.choose(doc, q), null);
-  const dialog = doc.createElement('div');
-  dialog.setAttribute('role', 'dialog');
-  setRendered(dialog);
-  doc.body.append(dialog);
-  assert.equal(F.choose(doc, premium), null);
-  dialog.remove();
-  element(doc, 'button').setAttribute('aria-label', '2 passengers');
-  assert.equal(F.choose(doc, premium), null);
-});
 test('premium search ignores cheaper Main Plus, unlabelled and wrong-cabin airline offers', () => {
   const offer = (name: string, amount: number) =>
     '<div>Book with Cathay Pacific<span>Airline</span><button aria-label="Continue to book with Cathay Pacific' +
@@ -298,34 +129,95 @@ test('premium search ignores cheaper Main Plus, unlabelled and wrong-cabin airli
   const summary = element(booking, 'p');
   summary.textContent = summary.innerText.replace('One wayEconomy', 'One wayPremium economy');
   const premium: Query = { ...q, cabin: 'premium' };
-  assert.deepEqual(
-    F.directOffers(booking, premium, choice).map((o) => o.cash),
-    [1743],
-  );
+  assert.equal(F.directOffer(booking, premium, choice)?.cash, 1743);
   element(booking, 'div:last-child').remove();
-  assert.deepEqual(F.directOffers(booking, premium, choice), []);
+  assert.equal(F.directOffer(booking, premium, choice), undefined);
 });
+test('JFK–LHR uses the Virgin Atlantic Premium price, excluding Economy and the agency headline', () => {
+  const query: Query = { from: 'JFK', to: 'LHR', date: '2027-05-11', cabin: 'premium', stops: 0 };
+  const selected = { carrier: 'Virgin Atlantic', time: '8:05 AM', stops: 0 };
+  const html = `
+    <p>One wayPremium Economy 1 passenger $899 Lowest total price Selected flights Track prices Tue, May 11 8:05 AM – 8:10 PM Virgin AtlanticAir France, Delta, KLM 7 hr 5 min JFK–LHR Nonstop Book with points</p>
+    <div>Book with Virgin Atlantic<span>Airline</span>
+      <section>Not included: Premium economy<button aria-label="Continue to book with Virgin Atlantic, Economy Delight Flex for 680 US dollars">Continue anyway</button></section>
+      <section>Cheapest option matching your search<button aria-label="Continue to book with Virgin Atlantic, Premium for 915 US dollars">Continue</button></section>
+      <section><button aria-label="Continue to book with Virgin Atlantic, Premium Flex for 1155 US dollars">Continue</button></section>
+    </div>
+    <div>Book with BudgetAir<button aria-label="Continue to book with BudgetAir for 899 US dollars">Continue</button></div>`;
+  const read = (source: string, carrier = selected.carrier) =>
+    F.directOffer(page(source), query, { ...selected, carrier });
+  assert.deepEqual(read(html), {
+    seller: 'Virgin Atlantic',
+    fare: 'Premium',
+    cash: 915,
+    stops: 0,
+    time: '8:05 AM',
+  });
+  assert.equal(
+    read(html.replace('915 US dollars">Continue', '915 US dollars">Continue anyway'))?.cash,
+    1155,
+  );
+  assert.equal(read(html.replaceAll('Virgin Atlantic', 'Example Air'), 'Example Air'), undefined);
+  assert.equal(
+    read(html.replace('Virgin Atlantic<span>Airline', 'Virgin Atlantic<span>Travel agency')),
+    undefined,
+  );
+  assert.equal(read(html.replace('One wayPremium Economy', 'One wayEconomy')), undefined);
+  assert.equal(read(html.replace('JFK–LHR', 'JFK–LGW')), undefined);
+});
+
+test('JFK–LHR confirms Icelandair Saga Premium as Business on the booking page', () => {
+  const query: Query = { from: 'JFK', to: 'LHR', date: '2027-05-11', cabin: 'business', stops: 1 };
+  const html = `
+    <p>One wayBusiness Class 1 passenger $1,235 Lowest total price Selected flights Track prices Tue, May 11 8:30 PM – 11:55 AM+1 Icelandair JFK–LHR 1 stop 1 hr 20 min KEF Book with points</p>
+    <div>Book with Icelandair<span>Airline</span>
+      <section>Not included: Business<button aria-label="Continue to book with Icelandair, Economy Flex for 531 US dollars">Continue anyway</button></section>
+      <section>Cheapest option matching your search<button aria-label="Continue to book with Icelandair, Saga Premium for 1356 US dollars">Continue</button></section>
+      <section><button aria-label="Continue to book with Icelandair, Saga Premium Flex for 1561 US dollars">Continue</button></section>
+    </div>
+    <div>Book with BudgetAir<button aria-label="Continue to book with BudgetAir for 1235 US dollars">Continue</button></div>`;
+  const trip = { carrier: 'Icelandair', time: '8:30 PM', stops: 1 };
+  assert.equal(F.directOffer(page(html), query, trip)?.cash, 1356);
+  assert.equal(F.directOffer(page(html), query, trip)?.fare, 'Saga Premium');
+  assert.equal(
+    F.directOffer(
+      page(html.replace('1356 US dollars">Continue', '1356 US dollars">Continue anyway')),
+      query,
+      trip,
+    )?.cash,
+    1561,
+  );
+  assert.equal(
+    F.directOffer(page(html.replaceAll('Icelandair', 'Example Air')), query, {
+      ...trip,
+      carrier: 'Example Air',
+    }),
+    undefined,
+  );
+  assert.equal(
+    F.directOffer(
+      page(html.replace('Business Class', 'Premium Economy')),
+      { ...query, cabin: 'premium' },
+      trip,
+    ),
+    undefined,
+  );
+});
+
 test('one-stop limit accepts a qualifying nonstop airline offer and excludes downgrades and agencies', () => {
   const query: Query = { from: 'EWR', to: 'NRT', date: '2026-12-31', cabin: 'business', stops: 1 };
-  const itinerary = flightChoice(
-    'From 3499 US dollars. Nonstop flight with United. Leaves Newark Liberty International Airport at 10:55 AM on Thursday, December 31 and arrives at Narita International Airport at 3:15 PM on Friday, January 1. Total duration 14 hr 20 min. Select flight',
-    query,
-  );
+  const itinerary = { carrier: 'United', time: '10:55 AM', stops: 0 };
   const booking = page(
     '<p>One wayBusiness Class 1 passenger $3,289 Lowest total price Selected flights Track prices Thu, Dec 31 10:55 AM – 3:15 PM+1 UnitedANA 14 hr 20 min EWR–NRT Nonstop Booking options</p>' +
       '<div>Book with UnitedAirline<button aria-label="Continue to book with United, Premium Economy for 1968 US dollars">Continue</button>' +
       '<button aria-label="Continue to book with United, Business for 3565 US dollars">Continue</button></div>' +
       '<div>Book with FlightHubTravel agency<button aria-label="Continue to book with FlightHub for 3289 US dollars">Continue</button></div>',
   );
-  assert.deepEqual(
-    F.directOffers(booking, query, itinerary).map((x) => x.cash),
-    [3565],
-  );
+  assert.equal(F.directOffer(booking, query, itinerary)?.cash, 3565);
 });
 
 const regional: Query = { from: 'LGA', to: 'CAE', date: '2027-01-07', cabin: 'economy', stops: 0 };
-const domesticLabel =
-  'From 379 US dollars. Nonstop flight with American. Operated by Republic Airways as American Eagle. Leaves LaGuardia Airport at 12:29 PM on Thursday, January 7 and arrives at Columbia Metropolitan Airport at 2:47 PM on Thursday, January 7. Total duration 2 hr 18 min. 1 carry-on bag included. Select flight';
+const american = { carrier: 'American', time: '12:29 PM', stops: 0 };
 const airlineCard = (seller: string, fare: string, price: number) =>
   '<div>Book with ' +
   seller +
@@ -346,8 +238,7 @@ const domesticPage = (cabin: string, marker: string, offers: string) =>
   );
 
 test('domestic codeshares use the marketing carrier and its own economy price', () => {
-  const choice = flightChoice(domesticLabel, regional);
-  assert.equal(choice.carrier, 'American');
+  const choice = american;
   const booking = domesticPage(
     'Economy (include Basic)',
     '',
@@ -355,44 +246,38 @@ test('domestic codeshares use the marketing carrier and its own economy price', 
       airlineCard('American', 'Main Cabin', 379) +
       airlineCard('American', 'First', 460),
   );
-  assert.deepEqual(
-    F.directOffers(booking, regional, choice).map((x) => x.cash),
-    [379],
-  );
+  assert.equal(F.directOffer(booking, regional, choice)?.cash, 379);
+  element(booking, 'button[aria-label*="Main Cabin"]').remove();
+  assert.equal(F.directOffer(booking, regional, choice), undefined);
   assert.equal(PointLens.cpp(379, 25.6, 4500).toFixed(2), '7.85');
-  assert.equal(
-    flightChoice(
-      domesticLabel.replace(
-        'American. Operated by Republic Airways as American Eagle',
-        'Delta. Operated by Endeavor Air DBA Delta Connection',
-      ),
-      regional,
-    ).carrier,
-    'Delta',
-  );
 });
-test('a domestic first fare under Business requires two First Class labels and no downgrade', () => {
+
+test('equal airline prices keep the first eligible fare in display order', () => {
+  const booking = domesticPage(
+    'Economy',
+    '',
+    airlineCard('American', 'Main Cabin', 379) + airlineCard('American', 'Basic Economy', 379),
+  );
+  assert.equal(F.directOffer(booking, regional, american)?.fare, 'Main Cabin');
+});
+
+test('a single unnamed seller cannot confirm a First Class fare under Business', () => {
   const req: Query = { ...regional, cabin: 'business' };
-  const label = domesticLabel.replace('379', '460').replace('1 carry-on', 'First Class 1 carry-on');
-  const chosen = flightChoice(label, req);
+  const chosen = american;
   const seller = airlineCard('American', '', 460);
   const first = domesticPage('Business Class', 'First Class', seller);
-  assert.deepEqual(
-    F.directOffers(first, req, chosen).map((o) => [o.cash, o.fare]),
-    [[460, 'First Class']],
-  );
-  assert.deepEqual(F.directOffers(first, req, flightChoice(domesticLabel, req)), []);
-  assert.deepEqual(F.directOffers(domesticPage('Business Class', '', seller), req, chosen), []);
-  assert.deepEqual(
-    F.directOffers(
+  assert.equal(F.directOffer(first, req, chosen), undefined);
+  assert.equal(F.directOffer(domesticPage('Business Class', '', seller), req, chosen), undefined);
+  assert.equal(
+    F.directOffer(
       domesticPage('Business Class', 'First Class', airlineCard('American', 'Main Cabin', 379)),
       req,
       chosen,
     ),
-    [],
+    undefined,
   );
-  assert.deepEqual(
-    F.directOffers(
+  assert.equal(
+    F.directOffer(
       domesticPage(
         'Business Class',
         'First Class',
@@ -401,65 +286,77 @@ test('a domestic first fare under Business requires two First Class labels and n
       req,
       chosen,
     ),
-    [],
+    undefined,
   );
-  assert.deepEqual(
-    F.directOffers(
+  assert.equal(
+    F.directOffer(
       domesticPage('Business Class', 'First Class', airlineCard('Delta', '', 460)),
       req,
       chosen,
     ),
-    [],
+    undefined,
   );
 });
-test('one-stop pricing matches Air Canada instead of Jazz and excludes a cheaper agency', () => {
-  const req: Query = { from: 'EWR', to: 'NRT', date: '2026-12-31', cabin: 'economy', stops: 1 };
-  const label =
-    'From 1071 US dollars. 1 stop flight with Air Canada. Operated by Air Canada Express - Jazz. Leaves Newark Liberty International Airport at 8:00 AM on Thursday, December 31 and arrives at Narita International Airport at 4:30 PM on Friday, January 1. Total duration 18 hr 30 min. Layover (1 of 1) is a 2 hr 52 min layover at Toronto Pearson International Airport in Toronto. Select flight';
-  const booking = page(
-    '<p>One wayEconomy 1 passenger $1,048 Lowest total price Selected flights Track prices Thu, Dec 31 8:00 AM – 4:30 PM+1 Air CanadaUnited, ANAOperated by Air Canada Express - Jazz 18 hr 30 min EWR–NRT 1 stop 2 hr 52 min YYZ Booking options</p>' +
-      airlineCard('Air Canada', 'Standard', 1071) +
-      airlineCard('Air Canada', 'Flex', 1165) +
-      '<div>Book with CheapOairTravel agency<button aria-label="Continue to book with CheapOair for 1048 US dollars">Continue</button></div>',
+test('a named first class offer and selected nonstop flight can corroborate Business without a search label', () => {
+  const req: Query = { ...regional, cabin: 'business' };
+  const selected = american;
+  const seller = airlineCard('American', 'First', 460);
+  const quote = (marker: string) =>
+    F.directOffer(domesticPage('Business Class', marker, seller), req, selected);
+  assert.equal(quote('First Class')?.cash, 460);
+  for (const marker of [
+    '',
+    'Economy First Class',
+    'Premium First Class',
+    'Mixed cabin First Class',
+  ])
+    assert.equal(quote(marker), undefined);
+  const connecting = domesticPage('Business Class', 'First Class', seller);
+  const summary = element(connecting, 'p');
+  summary.textContent = summary.innerText.replace('Nonstop', '1 stop');
+  assert.equal(
+    F.directOffer(connecting, { ...req, stops: 1 }, { ...selected, stops: 1 }),
+    undefined,
   );
-  const chosen = flightChoice(label, req);
-  assert.equal(chosen.carrier, 'Air Canada');
-  assert.deepEqual(
-    F.directOffers(booking, req, chosen).map((o) => o.cash),
-    [1071, 1165],
-  );
-  assert.equal(F.parseChoice(label, { ...req, stops: 0 }), null);
-  assert.equal(PointLens.fee('+ $80.90 CAD'), null);
-  assert.equal(PointLens.cpp(1052, null, 55000).toFixed(2), '1.91');
 });
 
-test('startup waits for a hidden tab, never selects on a focused page, and distinguishes rejected selections', async () => {
-  for (const mode of ['transient', 'focused', 'always-visible', 'rejected']) {
-    const doc = list();
-    let clicked = false;
-    let selectedWhileVisible = false;
-    element(doc, '[role="link"]').onclick = () => {
-      clicked = true;
-      selectedWhileVisible = !doc.hidden;
-    };
-    const actions = await runLookup(doc, q, {
-      initiallyVisible: mode !== 'rejected',
-      focused: mode === 'focused',
-      hideAfterStartup: mode === 'transient',
-      rejectSelection: mode === 'rejected',
-      stopWhen: () => clicked,
-    });
-    assert.equal(selectedWhileVisible, false);
-    assert.equal(clicked, mode === 'transient');
-    if (mode === 'focused' || mode === 'always-visible') {
-      assert.deepEqual(
-        actions.map((a) => a.type),
-        ['identify', 'result'],
-      );
-      assert.equal(actions.at(-1)?.error, 'cancelled');
-    }
-    if (mode === 'rejected') assert.equal(actions.at(-1)?.error, 'unknown');
+test('premium brands never stand in for an economy price', () => {
+  for (const [carrier, fare] of [
+    ['Icelandair', 'Saga Premium'],
+    ['Virgin Atlantic', 'Premium'],
+    ['Virgin Atlantic', 'Premium Flex'],
+    ['United', 'United Premium Plus'],
+    ['United', 'United Polaris'],
+    ['JetBlue', 'Mint'],
+    ['American', 'Flagship'],
+    ['Delta', 'Delta One Basic'],
+    ['Aeromexico', 'Premier Basica'],
+  ] as const) {
+    const booking = domesticPage(
+      'Economy',
+      '',
+      airlineCard(carrier, fare, 670) + airlineCard(carrier, 'Standard', 710),
+    );
+    const summary = element(booking, 'p');
+    summary.textContent = summary.innerText.replaceAll('American', carrier);
+    assert.equal(F.directOffer(booking, regional, { ...american, carrier })?.cash, 710, fare);
   }
+});
+
+test('one-stop pricing matches Air Canada instead of Jazz and excludes a cheaper agency', () => {
+  const req: Query = { from: 'EWR', to: 'NRT', date: '2026-12-31', cabin: 'economy', stops: 1 };
+  const booking = page(
+    '<p>One wayEconomy 1 passenger $1,048 Lowest total price Selected flights Track prices Thu, Dec 31 8:00 AM – 4:30 PM+1 Air CanadaUnited, ANAOperated by Air Canada Express - Jazz 18 hr 30 min EWR–NRT 1 stop 2 hr 52 min YYZ Booking options</p>' +
+      airlineCard('Air Canada', 'Flex', 1165) +
+      airlineCard('Air Canada', 'Standard', 1071) +
+      '<div>Book with CheapOairTravel agency<button aria-label="Continue to book with CheapOair for 1048 US dollars">Continue</button></div>',
+  );
+  const chosen = { carrier: 'Air Canada', time: '8:00 AM', stops: 1 };
+  assert.equal(F.directOffer(booking, req, chosen)?.cash, 1071);
+  element(booking, 'button[aria-label*="Standard"]').remove();
+  assert.equal(F.directOffer(booking, req, chosen)?.cash, 1165);
+  assert.equal(PointLens.fee('+ $80.90 CAD'), null);
+  assert.equal(PointLens.cpp(1052, null, 55000).toFixed(2), '1.91');
 });
 
 const shanghai: Query = { from: 'LGA', to: 'PVG', date: '2027-01-07', cabin: 'business', stops: 1 };
@@ -488,6 +385,142 @@ const shanghaiBooking = (card = unnamedBusinessCard) =>
       '<div>Book with Booking.comTravel agency<button aria-label="Continue to book with Booking.com for 4000 US dollars">Continue</button></div>',
   );
 
+const mexico: Query = { from: 'ORD', to: 'MEX', date: '2027-02-13', cabin: 'business', stops: 1 };
+const matchingFare = 'Cheapest option matching your search';
+const deltaMexico = `
+  <p>One wayBusiness Class 1 passenger $385 Lowest total price Selected flights Track prices Sat, Feb 13 5:46 PM – 11:15 AM+1 Delta 17 hr 29 min ORD–MEX 1 stop 11 hr 37 min ATL First Class + Business Class</p>
+  <p>Book with points Flight details Economy Premium Business First Booking Options</p>
+  <div>Book with DeltaAirline
+    <div>Delta Comfort Extra $345 Not included: Business<button aria-label="Continue to book with Delta, Delta Comfort Extra for 345 US dollars">Continue anyway</button></div>
+    <div>Delta First Classic $385<div>${matchingFare}<div><button aria-label="Continue to book with Delta, Delta First Classic for 385 US dollars">Continue</button></div></div></div>
+    <div>Delta First Extra $530<button aria-label="Continue to book with Delta, Delta First Extra for 530 US dollars">Continue</button></div>
+  </div>`;
+
+test('ORD–MEX confirms the matching First + Business ticket', () => {
+  assert.deepEqual(
+    F.directOffer(page(deltaMexico), mexico, { carrier: 'Delta', stops: 1, time: '5:46 PM' }),
+    {
+      seller: 'Delta',
+      fare: 'Delta First Classic · First + Business',
+      cash: 385,
+      time: '5:46 PM',
+      stops: 1,
+    },
+  );
+});
+
+test('a connecting First offer requires both cabin names and a match on that exact fare', () => {
+  const selected = { carrier: 'Delta', time: '5:46 PM', stops: 1 };
+  const read = (html: string) => F.directOffer(page(html), mexico, selected);
+  const cabins = 'First Class + Business Class';
+  assert.equal(read(deltaMexico.replace(cabins, 'Business Class + First Class'))?.cash, 385);
+  for (const wrong of [
+    'First Class',
+    'Business Class',
+    'Economy + Business Class',
+    'Premium Economy + ' + cabins,
+    'Mixed cabin ' + cabins,
+  ]) {
+    assert.equal(read(deltaMexico.replace(cabins, wrong)), undefined, wrong);
+  }
+  for (const invalid of [
+    deltaMexico.replace(matchingFare, ''),
+    deltaMexico.replace(matchingFare, 'Not included: Business'),
+    deltaMexico.replace(matchingFare, '').replace('Delta Comfort Extra $345', matchingFare),
+    deltaMexico.replace('385 US dollars">Continue', '385 US dollars">Continue anyway'),
+    deltaMexico.replace('DeltaAirline', 'DeltaTravel agency'),
+    deltaMexico.replace('ORD–MEX', 'MDW–MEX'),
+  ])
+    assert.equal(read(invalid), undefined);
+});
+
+test('a named Business fare cannot override an explicit lower cabin on a connection', () => {
+  const selected = { carrier: 'Delta', time: '5:46 PM', stops: 1 };
+  const booking = deltaMexico.replaceAll('Delta First Classic', 'Delta One Classic');
+  const cabins = 'First Class + Business Class';
+  assert.equal(
+    F.directOffer(page(booking.replace(cabins, 'Business Class')), mexico, selected)?.cash,
+    385,
+  );
+  for (const mixed of [
+    'Economy + Business Class',
+    'Business Class + Premium Economy',
+    'Premium Economy + ' + cabins,
+  ]) {
+    assert.equal(
+      F.directOffer(page(booking.replace(cabins, mixed)), mexico, selected),
+      undefined,
+      mixed,
+    );
+  }
+});
+
+test('ORD–MEX prices Aeromexico Premier using the airline card', () => {
+  const query = { ...mexico, stops: 0 };
+  const doc = page(
+    '<p>One wayBusiness Class 1 passenger $292 Lowest total price Selected flights Track prices Sat, Feb 13 3:35 PM – 8:15 PM AeromexicoDelta 4 hr 40 min ORD–MEX Nonstop</p>' +
+      '<p>Book with points Flight details Economy Premium Business First Booking Options AM 687 Direct 27k Booking options</p>' +
+      '<div>Book with AeromexicoAirline' +
+      '<button aria-label="Continue to book with Aeromexico, Premier Basica for 399 US dollars">Continue</button>' +
+      '<button aria-label="Continue to book with Aeromexico, Premier Clasica for 484 US dollars">Continue</button>' +
+      '<button aria-label="Continue to book with Aeromexico, Premier Flex for 639 US dollars">Continue</button></div>' +
+      '<div>Book with eDreams<button aria-label="Continue to book with eDreams for 292 US dollars">Continue</button></div>',
+  );
+  const chosen = { carrier: 'Aeromexico', time: '3:35 PM', stops: 0 };
+  assert.deepEqual(F.directOffer(doc, query, chosen), {
+    seller: 'Aeromexico',
+    fare: 'Premier Basica',
+    cash: 399,
+    time: '3:35 PM',
+    stops: 0,
+  });
+  for (const price of [399, 484, 639]) {
+    assert.equal(F.directOffer(doc, { ...query, stops: 1 }, chosen)?.cash, price);
+    element(doc, `button[aria-label*="${price} US dollars"]`).remove();
+  }
+  assert.equal(F.directOffer(doc, query, chosen), undefined);
+});
+
+test('Premier is not a general business cabin label', () => {
+  const request: Query = { ...regional, cabin: 'business' };
+  const chosen = american;
+  for (const [carrier, fare] of [
+    ['American', 'Premier Flex'],
+    ['Aeromexico', 'Premier Access'],
+  ] as const) {
+    const booking = domesticPage('Business Class', '', airlineCard(carrier, fare, 380));
+    assert.equal(F.directOffer(booking, request, { ...chosen, carrier }), undefined);
+  }
+});
+
+test('international fare brands match only the selling airline and the requested cabin', () => {
+  for (const [airline, fare, cabin] of [
+    ['Virgin Atlantic', 'Upper Class', 'business'],
+    ['British Airways', 'Club World', 'business'],
+    ['British Airways', 'World Traveller Plus', 'premium'],
+    ['Korean Air', 'Prestige Class', 'business'],
+    ['United', 'United Polaris', 'business'],
+    ['United', 'United Premium Plus', 'premium'],
+  ] as const) {
+    const to = airline === 'Korean Air' ? 'ICN' : 'LHR';
+    const from = airline === 'United' ? 'EWR' : 'JFK';
+    const read = (requested: Query['cabin'], carrier: string) =>
+      F.directOffer(
+        page(
+          `<p>One way${PointLens.cabins[requested]} 1 passenger Selected flights Thu, Jan 7 1:40 PM ${carrier} ${from}–${to} Nonstop Booking options</p>` +
+            airlineCard(carrier, fare, 2100),
+        ),
+        { ...q, from, to, cabin: requested },
+        { ...choice, carrier },
+      );
+    assert.equal(read(cabin, airline)?.cash, 2100, fare);
+    assert.equal(read(cabin, 'Other Airline'), undefined, fare);
+    assert.equal(read('economy', airline), undefined, fare);
+    assert.equal(read('economy', 'Other Airline'), undefined, fare);
+    assert.equal(read(cabin === 'business' ? 'premium' : 'business', airline), undefined, fare);
+  }
+});
+
 test('Seoul prices Delta One separately from Premium Select, agencies and downgrade buttons', () => {
   const seoul = { ...shanghai, to: 'ICN' };
   const delta = { ...connection, carrier: 'Delta' };
@@ -502,18 +535,17 @@ test('Seoul prices Delta One separately from Premium Select, agencies and downgr
       airlineCard('Delta', 'Delta One Classic', 2400).replace('>Continue<', '>Continue anyway<') +
       '<div>Book with FlightHubTravel agency<button aria-label="Continue to book with FlightHub for 3207 US dollars">Continue</button></div>',
   );
-  assert.deepEqual(
-    F.directOffers(doc, seoul, delta).map((o) => o.cash),
-    [3373, 3823],
-  );
+  assert.equal(F.directOffer(doc, seoul, delta)?.cash, 3373);
+  element(doc, 'button[aria-label*="3373 US dollars"]').remove();
+  assert.equal(F.directOffer(doc, seoul, delta)?.cash, 3823);
   const summary = element(doc, 'p');
   summary.textContent = summary.innerText.replace('Business Class', 'Economy');
-  assert.deepEqual(F.directOffers(doc, { ...seoul, cabin: 'economy' }, delta), []);
+  assert.equal(F.directOffer(doc, { ...seoul, cabin: 'economy' }, delta), undefined);
 });
 
 test('Shanghai requires the exact single airline offer and full business itinerary before accepting the price', () => {
   const doc = shanghaiBooking();
-  assert.deepEqual(F.directOffers(doc, shanghai, connection), []);
+  assert.equal(F.directOffer(doc, shanghai, connection), undefined);
   for (const card of [
     unnamedBusinessCard.repeat(2),
     unnamedBusinessCard.replace('$5,314', '$5,410'),
@@ -536,49 +568,206 @@ test('Shanghai requires the exact single airline offer and full business itinera
     expandedTrip.replace('6:00 AM', '8:00 AM'),
   ]) {
     trip.textContent = invalid;
-    assert.equal(F.expandedBusiness(doc, shanghai, connection, check), undefined);
+    assert.equal(F.expandedOffer(doc, shanghai, connection, check), undefined);
   }
   trip.textContent = expandedTrip;
-  assert.equal(F.expandedBusiness(doc, shanghai, connection, check)?.cash, 5314);
+  assert.equal(F.expandedOffer(doc, shanghai, connection, check)?.cash, 5314);
   const card = element(doc, 'button[aria-label^="Continue to book with Air Canada"]').parentElement;
   assert.ok(card);
   card.innerHTML = card.innerHTML.replace('5314', '5100').replace('5,314', '5,100');
   setRendered(
     element(card.ownerDocument, 'button[aria-label^="Continue to book with Air Canada"]'),
   );
-  assert.equal(F.expandedBusiness(doc, shanghai, connection, check), undefined);
+  assert.equal(F.expandedOffer(doc, shanghai, connection, check), undefined);
 });
 
-test('the comparison opens only the itinerary details once for an unnamed business fare', async () => {
-  const doc = list();
-  setCabin(doc, 'Business');
-  element(doc, '[aria-label^="Where from"]').setAttribute('aria-label', 'Where from? New York LGA');
-  element(doc, '[aria-label^="Where to"]').setAttribute('aria-label', 'Where to? Shanghai PVG');
-  const result = element(doc, '[role="link"]');
-  result.setAttribute(
-    'aria-label',
-    'From 5314 US dollars. 1 stop flight with Air Canada. Leaves LaGuardia Airport at 6:00 AM on Thursday, January 7 and arrives at Shanghai Pudong International Airport at 4:25 PM on Friday, January 8. Total duration 21 hr 25 min. Select flight',
+test('JFK–PVG verifies both Premium Economy legs before using the Singapore Airlines price', () => {
+  const query: Query = { from: 'JFK', to: 'PVG', date: '2027-04-21', cabin: 'premium', stops: 1 };
+  const selected = { carrier: 'Singapore Airlines', time: '10:15 PM', stops: 1 };
+  const html = `
+    <p>One wayPremium Economy 1 passenger $1,273 Lowest total price Selected flights Track prices</p>
+    <div id="trip">Wed, Apr 21 10:15 PM – 3:05 PM+2 Singapore Airlines 28 hr 50 min JFK–PVG 1 stop 4 hr SIN</div>
+    <button id="details" aria-expanded="false" aria-label="Flight details. Departing flight on Wednesday, April 21. Leaves John F. Kennedy International Airport at 10:15 PM on Wednesday, April 21 and arrives at Shanghai Pudong International Airport at 3:05 PM on Friday, April 23."></button>
+    <p>Book with points Flight details Economy Premium Business First Booking options</p>
+    <div>Book with Singapore Airlines<span>Airline</span> $1,417 <button aria-label="Continue to book with Singapore Airlines airline for 1417 US dollars">Continue</button> View options</div>
+    <div>Book with BudgetAir $1,273 <button aria-label="Continue to book with BudgetAir for 1273 US dollars">Continue</button></div>`;
+  const doc = page(html);
+  assert.equal(F.directOffer(doc, query, selected), undefined);
+  assert.equal(
+    F.detailsCheck(page(html.replace('id="details" aria-expanded="false"', '')), query, selected),
+    undefined,
   );
-  const clicks: string[] = [];
-  doc.addEventListener('click', (event) => {
-    const target = event.target as Element;
-    if (target.tagName === 'BUTTON') clicks.push(target.id);
+  assert.equal(
+    F.detailsCheck(page(html.replace('JFK–PVG', 'JFK–SHA')), query, selected),
+    undefined,
+  );
+  const check = F.detailsCheck(doc, query, selected);
+  assert.ok(check);
+  assert.equal(F.expandedOffer(doc, query, selected, check), undefined);
+  check.button.setAttribute('aria-expanded', 'true');
+  const trip = element(doc, '#trip');
+  const details = [
+    'Departing flight Wed, Apr 21 10:15 PM John F. Kennedy International Airport (JFK)',
+    'Travel time: 18 hr 50 min 5:05 AM+2 Singapore Changi Airport (SIN) Singapore Airlines Premium Economy SQ 23',
+    '4 hr layover Singapore (SIN) 9:05 AM Singapore Changi Airport (SIN)',
+    'Travel time: 6 hr 3:05 PM Shanghai Pudong International Airport (PVG) Singapore Airlines Premium Economy SQ 830 Change flight',
+  ].join(' ');
+  for (const invalid of [
+    details.replace('Premium Economy', 'Economy'),
+    details.replace('Premium Economy SQ 830', 'Economy SQ 830'),
+    details.replace('Premium Economy SQ 830', 'SQ 830'),
+    details.replace('Premium Economy', 'Business Class'),
+    details.replace('Changi Airport (SIN)', 'Changi Airport (HKG)'),
+    details.replace('(PVG)', '(SHA)'),
+    details.replace('10:15 PM', '10:50 PM'),
+  ]) {
+    trip.textContent = invalid;
+    assert.equal(F.expandedOffer(doc, query, selected, check), undefined, invalid);
+  }
+  trip.textContent = details;
+  const offer = F.expandedOffer(doc, query, selected, check);
+  assert.equal(offer?.cash, 1417);
+  assert.equal(offer?.seller, 'Singapore Airlines');
+  assert.match(offer?.fare ?? '', /^Premium Economy$/i);
+  element(doc, 'button[aria-label^="Continue to book with Singapore"]').setAttribute(
+    'aria-label',
+    'Continue to book with Singapore Airlines airline for 1273 US dollars',
+  );
+  assert.equal(F.expandedOffer(doc, query, selected, check), undefined);
+});
+
+test('nonstop First requires a confirmed First Class leg on an unnamed airline card', () => {
+  const query: Query = { ...q, cabin: 'first' };
+  const doc = page(`
+    <p>One wayFirst Class 1 passenger Selected flights</p>
+    <div id="trip">Thu, Jan 7 1:40 PM – 6:55 PM+1 Cathay Pacific JFK–HKG Nonstop</div>
+    <button aria-expanded="false" aria-label="Flight details. Departing flight on Thursday, January 7. Leaves John F. Kennedy International Airport at 1:40 PM on Thursday, January 7 and arrives at Hong Kong International Airport at 6:55 PM on Friday, January 8."></button>
+    <p>Booking options</p>
+    <div>Book with Cathay PacificAirline $9,100 <button aria-label="Continue to book with Cathay Pacific airline for 9100 US dollars">Continue</button></div>`);
+  assert.equal(F.directOffer(doc, query, choice), undefined);
+  const check = F.detailsCheck(doc, query, choice);
+  assert.ok(check);
+  check.button.setAttribute('aria-expanded', 'true');
+  const trip = element(doc, '#trip');
+  const details =
+    'Departing flight Thu, Jan 7 1:40 PM John F. Kennedy International Airport (JFK) Travel time: 16 hr 15 min 6:55 PM+1 Hong Kong International Airport (HKG) Cathay Pacific First Class Change flight';
+  for (const other of ['Business Class', 'Premium Economy', 'Economy', '']) {
+    trip.textContent = details.replace('First Class', other);
+    assert.equal(F.expandedOffer(doc, query, choice, check), undefined);
+  }
+  trip.textContent = details;
+  assert.equal(F.expandedOffer(doc, query, choice, check)?.cash, 9100);
+});
+
+test('tiny progress indicators do not keep a completed fare in the loading state', () => {
+  const doc = sellerPage();
+  for (const html of [
+    '<div role="progressbar"></div>',
+    '<div aria-busy="true"></div>',
+    '<p>Loading results</p>',
+  ]) {
+    doc.body.insertAdjacentHTML('beforeend', html);
+    const indicator = element(doc, 'body > :last-child');
+    for (const [width, height, expected] of [
+      [1, 1, false],
+      [180, 1, false],
+      [1, 50, false],
+      [180, 4, true],
+    ] as const) {
+      Object.defineProperty(indicator, 'getClientRects', {
+        configurable: true,
+        value: () => [{ width, height }],
+      });
+      assert.equal(F.loading(doc), expected);
+    }
+    indicator.remove();
+  }
+});
+
+test('only visible verification frames halt passive verification', () => {
+  const doc = page('<iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe>');
+  const frame = element(doc, 'iframe');
+  setRendered(frame, false);
+  assert.equal(F.blocked(doc), false);
+  setRendered(frame);
+  frame.setAttribute('aria-hidden', 'true');
+  assert.equal(F.blocked(doc), false);
+  frame.removeAttribute('aria-hidden');
+  assert.equal(F.blocked(doc), true);
+  frame.setAttribute('hidden', '');
+  assert.equal(F.blocked(doc), false);
+});
+test('JFK–CDG nonstop Business picks JetBlue Mint Base over a downgrade and the agency headline', () => {
+  const query: Query = { from: 'JFK', to: 'CDG', date: '2027-05-26', cabin: 'business', stops: 0 };
+  const selected = { carrier: 'JetBlue', time: '7:21 PM', stops: 0 };
+  const cards = `
+    <p>One wayBusiness Class 1 passenger $2,658 Lowest total price Selected flights Track prices Wed, May 26 7:21 PM – 9:15 AM+1 JetBlue 7 hr 54 min JFK–CDG Nonstop Book with points</p>
+    <div>Book with JetBlue<span>Airline</span>
+      <section>Not included: Business<button aria-label="Continue to book with JetBlue, Even More Flex for 1285 US dollars">Continue anyway</button></section>
+      <section>Cheapest option matching your search<button aria-label="Continue to book with JetBlue, Mint Base for 2659 US dollars">Continue</button></section>
+      <section><button aria-label="Continue to book with JetBlue, Mint for 2809 US dollars">Continue</button></section>
+      <section><button aria-label="Continue to book with JetBlue, Mint Flex for 3309 US dollars">Continue</button></section>
+    </div>
+    <div>Book with EaseMyTrip<button aria-label="Continue to book with EaseMyTrip for 2658 US dollars">Continue</button></div>`;
+  const read = (html: string, carrier = 'JetBlue') =>
+    F.directOffer(page(html), query, { ...selected, carrier });
+  assert.deepEqual(read(cards), {
+    seller: 'JetBlue',
+    time: '7:21 PM',
+    stops: 0,
+    fare: 'Mint Base',
+    cash: 2659,
   });
-  result.onclick = () => {
-    doc.body.innerHTML = shanghaiBooking().body.innerHTML;
-    const button = element(doc, '#details');
-    button.onclick = () => {
-      button.setAttribute('aria-expanded', 'true');
-      element(doc, '#trip').textContent = expandedTrip;
-    };
-  };
-  const messages = await runLookup(doc, shanghai);
-  assert.deepEqual(clicks, ['details']);
-  assert.deepEqual(structuredClone(messages.at(-1)?.offer), {
-    seller: 'Air Canada',
-    fare: 'Business Class',
-    cash: 5314,
-    time: '6:00 AM',
+  assert.equal(
+    read(cards.replace('Cheapest option matching your search', 'Not included: Business'))?.cash,
+    2809,
+  );
+  assert.equal(
+    read(cards.replace('Mint Base', 'Mint upgrade').replace(', Mint for', ', Other for'))?.cash,
+    3309,
+  );
+  assert.equal(read(cards.replaceAll('JetBlue', 'Another Air'), 'Another Air'), undefined);
+  assert.equal(
+    read(cards.replace('JetBlue<span>Airline', 'JetBlue<span>Travel agency')),
+    undefined,
+  );
+  assert.equal(
+    F.directOffer(
+      page(cards.replace('One wayBusiness Class', 'One wayEconomy')),
+      { ...query, cabin: 'economy' },
+      selected,
+    ),
+    undefined,
+  );
+});
+
+test('a domestic First connection needs the worker proof, the trip cabin and its own marked seller fare', () => {
+  const query: Query = { from: 'MSY', to: 'JFK', date: '2027-01-21', cabin: 'business', stops: 1 };
+  const trip: Itinerary = { carrier: 'American', time: '6:30 AM', stops: 1, domesticFirst: true };
+  const data = `<p>One wayBusiness Class 1 passenger Selected flights Thu, Jan 21 6:30 AM – 12:00 PM American MSY–JFK 1 stop 34 min CLT First Class</p>
+  <p>Book with points Flight details Economy Premium Business First Booking Options</p>
+  <div>Book with AmericanAirline
+    <div>Not included: Business<button aria-label="Continue to book with American, Main Select for 266 US dollars">Continue anyway</button></div>
+    <div>${matchingFare}<button aria-label="Continue to book with American, First for 316 US dollars">Continue</button></div>
+  </div>`;
+  const read = (body: string, choice = trip) => F.directOffer(page(body), query, choice);
+  assert.deepEqual(read(data), {
+    seller: 'American',
+    time: '6:30 AM',
     stops: 1,
+    fare: 'Domestic First',
+    cash: 316,
   });
+  assert.equal(read(data, { carrier: 'American', time: '6:30 AM', stops: 1 }), undefined);
+  for (const bad of [
+    data.replace(matchingFare, ''),
+    data.replace(matchingFare, 'Not included: Business'),
+    data.replace('First Class', 'Economy + First Class'),
+    data.replace('First Class', 'First Class + Business Class'),
+    data.replace('First Class', ''),
+    data.replace('First for', 'Business for'),
+    data.replace('MSY–JFK', 'MSY–EWR'),
+    data.replace('AmericanAirline', 'AmericanTravel agency'),
+  ])
+    assert.equal(read(bad), undefined);
 });
